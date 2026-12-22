@@ -17,6 +17,12 @@
 // browser's own folder handle (values, getFileHandle, getDirectoryHandle,
 // removeEntry, getFile, createWritable), so nothing else changes.
 //
+// Kept in this browser (IndexedDB, never sent anywhere): the folder's tree as
+// OneDrive or Google Drive last gave it, and each file read with its version
+// tag. A page asks the provider what changed (OneDrive: one delta request for
+// the whole tree) and downloads only the files whose tag moved; what the
+// provider says always wins. Signing out, or another folder, clears it.
+//
 // In an app the script says where the suite is:
 //   <script src="cloudfolder.js" data-suite="(the suite's address)"></script>
 
@@ -237,14 +243,34 @@ const CloudFolder = (() => {
       return { graph: [code, String(inner).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60)].filter(Boolean).join(' '), hint: String(e.message || '') };
     } catch (x) { return { graph: '', hint: '' }; }
   }
-  // A call to Graph or Drive with the token; one retry with a fresh token.
-  async function call(provider, url, opts, again) {
+  // Several calls may be asked for at once (a folder's files, read together);
+  // only a few go out at a time, so Microsoft and Google don't throttle.
+  const AT_ONCE = 4;
+  let running = 0;
+  const queued = [];
+  function gate(fn) {
+    return new Promise((resolve, reject) => {
+      const go = () => {
+        running++;
+        Promise.resolve().then(fn).then(resolve, reject).finally(() => { running--; const next = queued.shift(); if (next) next(); });
+      };
+      if (running < AT_ONCE) go(); else queued.push(go);
+    });
+  }
+  // A call to Graph or Drive with the token; one retry with a fresh token, and
+  // a "slow down" (429 or 503 with Retry-After) waited for, twice at most.
+  const call = (provider, url, opts) => gate(() => callNow(provider, url, opts, false, 0));
+  async function callNow(provider, url, opts, again, slowed) {
     const access = await token(provider);
     let r;
     try {
       r = await fetch(url, Object.assign({}, opts, { headers: Object.assign({ Authorization: 'Bearer ' + access }, (opts && opts.headers) || {}) }));
     } catch (e) { throw new CloudError('network', e.message); }      // offline, blocked by the network or an extension
-    if (r.status === 401 && !again) { delete tokens[provider]; delete tokens[provider + ':browse']; return call(provider, url, opts, true); }
+    if (r.status === 401 && !again) { delete tokens[provider]; delete tokens[provider + ':browse']; return callNow(provider, url, opts, true, slowed); }
+    if ((r.status === 429 || r.status === 503) && slowed < 2 && r.headers && r.headers.get('Retry-After')) {
+      await sleep(Math.min(Math.max(Number(r.headers.get('Retry-After')) || 1, 1), 8) * 1000);
+      return callNow(provider, url, opts, again, slowed + 1);
+    }
     if (r.status === 404) throw Object.assign(notFound(url), { status: 404 }, await refusalOf(r));
     if (!r.ok) throw Object.assign(new CloudError('http_' + r.status, url.split('?')[0] + ' ' + r.status), { status: r.status }, await refusalOf(r));
     return r;
@@ -281,11 +307,16 @@ const CloudFolder = (() => {
   const json = async (provider, url, opts) => (await call(provider, url, opts)).json();
 
   // ---- the two providers: list, read, write, make, remove -----------------------------
-  // A node: { id, name, dir, modified, size } plus driveId for OneDrive.
+  // A node: { id, name, dir, modified, size, tag, seen } plus driveId for OneDrive.
+  // tag: the provider's version of the file's content (OneDrive's cTag, Drive's
+  // checksum): the same tag means the same bytes. seen: when the provider said so.
+  const ONE_FIELDS = 'id,name,folder,file,size,lastModifiedDateTime,parentReference,eTag,cTag';
+  const oneTag = item => String((item && (item.cTag || item.eTag)) || '');
   const OneDrive = {
     node(item, driveId) {
       return { id: item.id, name: item.name, dir: !!item.folder, modified: Date.parse(item.lastModifiedDateTime) || Date.now(),
-               size: item.size || 0, driveId: (item.parentReference && item.parentReference.driveId) || driveId, count: item.folder ? item.folder.childCount : 0 };
+               size: item.size || 0, driveId: (item.parentReference && item.parentReference.driveId) || driveId, count: item.folder ? item.folder.childCount : 0,
+               tag: oneTag(item), seen: Date.now() };
     },
     async top() {
       const item = await json('onedrive', GRAPH + '/me/drive/root?$select=id,name,folder,parentReference,lastModifiedDateTime');
@@ -295,7 +326,7 @@ const CloudFolder = (() => {
     async probe(folder) { await json('onedrive', `${GRAPH}/drives/${folder.drive_id}/items/${folder.item_id}?$select=id`); },
     async list(dir) {
       const out = [];
-      let url = `${GRAPH}/drives/${dir.driveId}/items/${dir.id}/children?$select=id,name,folder,file,size,lastModifiedDateTime,parentReference&$top=200`;
+      let url = `${GRAPH}/drives/${dir.driveId}/items/${dir.id}/children?$select=${ONE_FIELDS}&$top=200`;
       while (url) {
         const page = await json('onedrive', url);
         (page.value || []).forEach(i => out.push(this.node(i, dir.driveId)));
@@ -304,7 +335,7 @@ const CloudFolder = (() => {
       return out;
     },
     async child(dir, name) {
-      const item = await json('onedrive', `${GRAPH}/drives/${dir.driveId}/items/${dir.id}:/${encodeURIComponent(name)}?$select=id,name,folder,file,size,lastModifiedDateTime,parentReference`);
+      const item = await json('onedrive', `${GRAPH}/drives/${dir.driveId}/items/${dir.id}:/${encodeURIComponent(name)}?$select=${ONE_FIELDS}`);
       return this.node(item, dir.driveId);
     },
     async read(file) {
@@ -315,10 +346,11 @@ const CloudFolder = (() => {
         { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: '' });
       return this.node(item, dir.driveId);
     },
+    // Returns the file's new tag ('' when OneDrive didn't say).
     async write(file, blob) {
       if (blob.size <= SIMPLE_MAX) {
-        await call('onedrive', `${GRAPH}/drives/${file.driveId}/items/${file.id}/content`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
-        return;
+        const r = await call('onedrive', `${GRAPH}/drives/${file.driveId}/items/${file.id}/content`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
+        try { return oneTag(await r.json()); } catch (e) { return ''; }
       }
       const session = await json('onedrive', `${GRAPH}/drives/${file.driveId}/items/${file.id}/createUploadSession`,
         { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }) });
@@ -328,7 +360,9 @@ const CloudFolder = (() => {
         // the upload address carries its own authorization: no token goes there
         const r = await fetch(session.uploadUrl, { method: 'PUT', headers: { 'Content-Range': `bytes ${at}-${end - 1}/${blob.size}` }, body: blob.slice(at, end) });
         if (!r.ok) throw new CloudError('upload_' + r.status, 'upload ' + r.status);
+        if (end === blob.size) { try { return oneTag(await r.json()); } catch (e) { return ''; } }
       }
+      return '';
     },
     async mkdir(dir, name) {
       const item = await json('onedrive', `${GRAPH}/drives/${dir.driveId}/items/${dir.id}/children`,
@@ -340,9 +374,12 @@ const CloudFolder = (() => {
       await call('onedrive', `${GRAPH}/drives/${node.driveId}/items/${node.id}`, { method: 'DELETE' });
     },
   };
+  const G_FIELDS = 'id,name,mimeType,modifiedTime,size,md5Checksum';
+  const gTag = f => String((f && (f.md5Checksum || (f.modifiedTime ? f.modifiedTime + ':' + (f.size || 0) : ''))) || '');
   const GDrive = {
     node(f) {
-      return { id: f.id, name: f.name, dir: f.mimeType === FOLDER_MIME, modified: Date.parse(f.modifiedTime) || Date.now(), size: Number(f.size) || 0 };
+      return { id: f.id, name: f.name, dir: f.mimeType === FOLDER_MIME, modified: Date.parse(f.modifiedTime) || Date.now(), size: Number(f.size) || 0,
+               tag: f.mimeType === FOLDER_MIME ? '' : gTag(f), seen: Date.now() };
     },
     async top() { return this.node(await json('gdrive', DRIVE + '/files/root?fields=id,name,mimeType,modifiedTime')); },
     async probe(folder) {
@@ -354,7 +391,7 @@ const CloudFolder = (() => {
       let pageToken = '';
       do {
         const q = encodeURIComponent(`'${dir.id}' in parents and trashed = false`);
-        const page = await json('gdrive', `${DRIVE}/files?q=${q}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,size)&pageSize=1000&orderBy=folder,name`
+        const page = await json('gdrive', `${DRIVE}/files?q=${q}&fields=nextPageToken,files(${G_FIELDS})&pageSize=1000&orderBy=folder,name`
           + '&supportsAllDrives=true&includeItemsFromAllDrives=true' + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''));
         (page.files || []).forEach(f => out.push(this.node(f)));
         pageToken = page.nextPageToken || '';
@@ -371,12 +408,14 @@ const CloudFolder = (() => {
       const boundary = 'aiccs' + Math.random().toString(36).slice(2);
       const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [dir.id] })}\r\n`
         + `--${boundary}\r\nContent-Type: application/json\r\n\r\n\r\n--${boundary}--`;
-      const f = await json('gdrive', `${UPLOAD}/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,mimeType,modifiedTime,size`,
+      const f = await json('gdrive', `${UPLOAD}/files?uploadType=multipart&supportsAllDrives=true&fields=${G_FIELDS}`,
         { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body });
       return this.node(f);
     },
+    // Returns the file's new tag ('' when Drive didn't say).
     async write(file, blob) {
-      await call('gdrive', `${UPLOAD}/files/${file.id}?uploadType=media&supportsAllDrives=true`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: blob });
+      const r = await call('gdrive', `${UPLOAD}/files/${file.id}?uploadType=media&supportsAllDrives=true&fields=${G_FIELDS}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: blob });
+      try { return gTag(await r.json()); } catch (e) { return ''; }
     },
     async mkdir(dir, name) {
       const f = await json('gdrive', `${DRIVE}/files?supportsAllDrives=true&fields=id,name,mimeType,modifiedTime`,
@@ -421,14 +460,241 @@ const CloudFolder = (() => {
     if (hit) hit.byName.then(m => { if (gone) m.delete(node.name); else m.set(node.name, node); }, () => {});
   }
 
-  // ---- folder and file handles, as clientfile.js expects them ---------------------------
-  class CloudFile {
-    constructor(provider, node) { this.kind = 'file'; this.name = node.name; this.provider = provider; this.node = node; }
-    async getFile() {
-      let blob;
-      try { blob = await API[this.provider].read(this.node); } catch (e) { if (e && e.name === 'NotFoundError') listings.clear(); throw e; }
-      return new File([blob], this.name, { type: blob.type || 'application/json', lastModified: this.node.modified });
+  // ---- kept in this browser ---------------------------------------------------------------
+  // Two stores in IndexedDB, in this browser only: `trees` (per chosen folder: every
+  // file and folder under it as the provider last gave them, and where to ask from
+  // next time) and `files` (per file: its bytes and the tag they were read with).
+  // Nothing here is ever trusted over the provider: a page asks what changed first,
+  // and a file is read from here only when its tag is the one the provider just gave.
+  const KEPT = { db: 'aicsuite-cloudfolder', trees: 'trees', files: 'files' };
+  const KEPT_TRUST = 15000;        // how long after the provider's answer a kept file may stand in for a download
+  let keptDb = null;
+  function kdb() {
+    if (keptDb) return keptDb;
+    const opening = new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') { reject(new Error('no indexedDB')); return; }
+      const req = indexedDB.open(KEPT.db, 1);
+      req.onupgradeneeded = () => { [KEPT.trees, KEPT.files].forEach(n => { if (!req.result.objectStoreNames.contains(n)) req.result.createObjectStore(n); }); };
+      req.onsuccess = () => { req.result.onversionchange = () => { req.result.close(); if (keptDb === opening) keptDb = null; }; resolve(req.result); };
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('blocked'));
+    });
+    keptDb = opening;
+    opening.catch(() => { if (keptDb === opening) keptDb = null; });
+    return opening;
+  }
+  // One request on one store. Never throws: with no IndexedDB (or a full disk)
+  // nothing is kept and every page reads from the provider, as before.
+  async function kdo(store, mode, fn) {
+    try {
+      const db = await kdb();
+      return await new Promise(resolve => {
+        const tx = db.transaction(store, mode);
+        const r = fn(tx.objectStore(store));
+        if (mode === 'readonly') { r.onsuccess = () => resolve(r.result === undefined ? null : r.result); r.onerror = () => resolve(null); }
+        else { tx.oncomplete = () => resolve(true); tx.onerror = tx.onabort = () => resolve(false); }
+      });
+    } catch (e) { return null; }
+  }
+  const kget = (store, key) => kdo(store, 'readonly', st => st.get(key));
+  const kput = (store, key, value) => kdo(store, 'readwrite', st => st.put(value, key));
+  const kdel = (store, key) => kdo(store, 'readwrite', st => st.delete(key));
+  // every kept entry whose key doesn't pass `keep` is removed
+  const ksweep = (store, keep) => kdo(store, 'readwrite', st => {
+    const c = st.openKeyCursor();
+    c.onsuccess = () => { const at = c.result; if (!at) return; if (!keep(String(at.key))) st.delete(at.key); at.continue(); };
+    return c;
+  });
+
+  // ---- the whole tree in one answer --------------------------------------------------------
+  // OneDrive: one delta request gives every file and folder under the chosen folder
+  // the first time, and only what changed after that. Google Drive (and a OneDrive
+  // that refuses delta on a folder): the folders are listed, several at a time.
+  const TREE_FRESH = 4000;         // one page asking twice in a row gets the same answer
+  const states = new Map();        // root key -> Promise<{ link, items, noDelta }>; items: id -> { n, p, d, t, s, m }
+  const checks = new Map();        // root key -> { at, pending, done }
+  const saving = {};
+  const rootKeyOf = (provider, node) => provider + ':' + (node.driveId || '') + ':' + node.id;
+  function stateOf(key) {
+    if (!states.has(key)) {
+      states.set(key, kget(KEPT.trees, key).then(st => (st && st.items && typeof st.items === 'object'
+        ? { link: String(st.link || ''), items: st.items, noDelta: !!st.noDelta, refused: !!st.noDelta } : { link: '', items: {}, noDelta: false, refused: false })));
     }
+    return states.get(key);
+  }
+  function persist(key) {
+    if (saving[key]) return;
+    saving[key] = setTimeout(() => {
+      delete saving[key];
+      const held = states.get(key);
+      if (held) held.then(st => kput(KEPT.trees, key, { link: st.link, items: st.items, noDelta: !!st.refused }), () => {});
+    }, 150);
+  }
+  // other tabs of this browser: something here changed the folder, so ask again
+  let channel = null;
+  try {
+    if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel(KEPT.db);
+      channel.onmessage = ev => { const k = ev && ev.data && ev.data.changed; if (k) { checks.delete(k); states.delete(k); listings.clear(); } };
+    }
+  } catch (e) { channel = null; }
+  // What this page itself did to the folder (a file made, written or removed),
+  // put into the kept tree at once: the next listing has it even before the
+  // provider's own change feed does.
+  function patch(key, fn) {
+    if (!key || !key.startsWith('onedrive:')) return;
+    stateOf(key).then(st => { fn(st.items); persist(key); }, () => {});
+    try { if (channel) channel.postMessage({ changed: key }); } catch (e) { /* best effort */ }
+  }
+  const DELTA_FIELDS = ONE_FIELDS + ',deleted';
+  async function deltaInto(root, url, items) {
+    let link = '', removed = false;
+    while (url) {
+      const page = await json('onedrive', url);
+      for (const v of page.value || []) {
+        if (!v || !v.id || v.id === root.id) continue;
+        if (v.deleted) { removed = removed || v.id in items; delete items[v.id]; continue; }
+        items[v.id] = { n: v.name, p: (v.parentReference && v.parentReference.id) || '', d: v.folder ? 1 : 0, t: v.folder ? '' : oneTag(v),
+                        s: v.size || 0, m: Date.parse(v.lastModifiedDateTime) || 0 };
+      }
+      url = page['@odata.nextLink'] || '';
+      link = page['@odata.deltaLink'] || link;
+    }
+    return { link, removed };
+  }
+  // the kept files of this folder that are no longer in it
+  const prune = (key, st) => ksweep(KEPT.files, k => !k.startsWith(key + '|') || k.slice(key.length + 1) in st.items);
+  async function deltaCheck(root, st, key) {
+    if (st.link) {
+      try {
+        const got = await deltaInto(root, st.link, st.items);
+        st.link = got.link || st.link;
+        if (got.removed) prune(key, st);
+        return;
+      } catch (e) {
+        // only "start over" (the place to ask from is too old) is answered by reading it all again
+        if (noUse(e)) throw e;
+      }
+    }
+    const items = {};
+    const got = await deltaInto(root, `${GRAPH}/drives/${root.driveId}/items/${root.id}/delta?$select=${DELTA_FIELDS}`, items);
+    st.items = items;
+    st.link = got.link;
+    prune(key, st);
+  }
+  // delta isn't offered on this folder (some work accounts): the folders are listed instead, and
+  // the next pages don't ask for it again
+  const unsupported = e => [400, 405, 501].includes((e && e.status) || 0);
+  // a failure that listing the folders would meet too: the page shows it
+  const noUse = e => !!e && (passing(e) || e.code === 'not_connected' || e.code === 'no_files' || e.status === 401 || e.status === 403);
+  // The folder's kept tree, checked with the provider now (or a moment ago).
+  function checked(provider, root) {
+    const key = rootKeyOf(provider, root), hit = checks.get(key);
+    if (hit && (hit.pending || Date.now() - hit.at < TREE_FRESH)) return hit.done;
+    const entry = { at: Date.now(), pending: true, done: null };
+    entry.done = (async () => {
+      if (provider !== 'onedrive') return { link: '', items: {}, noDelta: true };
+      const st = await stateOf(key);
+      if (!st.noDelta) {
+        try { await deltaCheck(root, st, key); }
+        catch (e) {
+          // any other refusal of delta: this page lists the folders instead (which says so itself if the folder is gone)
+          if (noUse(e)) throw e;
+          st.noDelta = true; st.refused = unsupported(e); st.link = ''; st.items = {};
+        }
+        persist(key);
+      }
+      entry.at = Date.now(); entry.pending = false;
+      return st;
+    })();
+    entry.done.catch(() => { if (checks.get(key) === entry) checks.delete(key); });
+    checks.set(key, entry);
+    return entry.done;
+  }
+  // The kept tree as nodes, and each folder's listing answered from it for a while
+  // (a file asked for by name right after is found with no call).
+  function viewOf(provider, root, st, at) {
+    const nodes = new Map(), kids = new Map([[root.id, []]]);
+    for (const id of Object.keys(st.items)) {
+      const it = st.items[id];
+      const n = { id, name: it.n, dir: !!it.d, modified: it.m || at, size: it.s || 0, driveId: root.driveId, count: 0, tag: it.d ? '' : String(it.t || ''), seen: at };
+      nodes.set(id, n);
+      if (n.dir && !kids.has(id)) kids.set(id, []);
+      if (!kids.has(it.p)) kids.set(it.p, []);
+      kids.get(it.p).push(n);
+    }
+    for (const [id, list] of kids) {
+      if (id !== root.id && !nodes.has(id)) continue;
+      listings.set(listKey(provider, { driveId: root.driveId, id }), { at, items: Promise.resolve(list), byName: Promise.resolve(new Map(list.map(n => [n.name, n]))) });
+    }
+    return { nodes, kids };
+  }
+  // Every file under `root`, down to `depth` folders, not entering a folder `skip` refuses:
+  // [{ node, folder, parentNode }], from the kept tree or from listings.
+  function flatten(view, root, depth, skip) {
+    const out = [], been = new Set();
+    (function visit(node, folder, d) {
+      if (been.has(node.id)) return;
+      been.add(node.id);
+      for (const n of view.kids.get(node.id) || []) {
+        if (!n.dir) { out.push({ node: n, folder, parentNode: node }); continue; }
+        if (d < depth && !(skip && skip(n.name, folder, d))) visit(n, folder ? folder + '/' + n.name : n.name, d + 1);
+      }
+    })(root, '', 0);
+    return out;
+  }
+  async function listedTree(provider, root, depth, skip) {
+    const out = [];
+    async function visit(node, folder, d) {
+      const byName = await listed(provider, node, true);
+      const below = [];
+      for (const n of byName.values()) {
+        if (!n.dir) { out.push({ node: n, folder, parentNode: node }); continue; }
+        if (d < depth && !(skip && skip(n.name, folder, d))) below.push(visit(n, folder ? folder + '/' + n.name : n.name, d + 1));
+      }
+      await Promise.all(below);
+    }
+    await visit(root, '', 0);
+    return out;
+  }
+  // Signing out, or the account's folder taken away: nothing of it stays in this browser.
+  async function forgetKept() {
+    states.clear(); checks.clear(); listings.clear();
+    await Promise.all([ksweep(KEPT.trees, () => false), ksweep(KEPT.files, () => false)]);
+  }
+  // Another folder (or another account's) kept here before: removed, this one stays.
+  function keepOnly(key) {
+    ksweep(KEPT.trees, k => k === key);
+    ksweep(KEPT.files, k => k.startsWith(key + '|'));
+  }
+
+  // ---- folder and file handles, as clientfile.js expects them ---------------------------
+  // root: the key of the chosen folder this file is under (what is kept is kept per folder).
+  class CloudFile {
+    constructor(provider, node, root) { this.kind = 'file'; this.name = node.name; this.provider = provider; this.node = node; this.root = root || ''; }
+    // getFile(): always downloaded (a save reads the file this way before it writes).
+    // getFile({ kept: true }): the bytes kept in this browser when the provider has just
+    // given this same tag for the file; else downloaded, and kept for the next page.
+    // Only bytes of the size the provider gave for the file are kept or used: a download
+    // that came back damaged, empty or cut off (a proxy's or a wifi sign-in page, a dropped
+    // connection) is never kept. The file given from what is kept says so (kept: true), so a
+    // reader that can't read it can drop it (dropKept) and read the file again.
+    async getFile(opts) {
+      const n = this.node, tag = n.tag || '';
+      const key = opts && opts.kept && this.root && tag ? this.root + '|' + n.id : '';
+      const asFile = blob => new File([blob], this.name, { type: blob.type || 'application/json', lastModified: n.modified });
+      const whole = blob => !!blob && !(n.size > 0 && blob.size !== n.size);
+      if (key && n.seen && Date.now() - n.seen < KEPT_TRUST) {
+        const hit = await kget(KEPT.files, key);
+        if (hit && hit.tag === tag && whole(hit.blob)) { const f = asFile(hit.blob); try { f.kept = true; } catch (e) { /* only a mark */ } return f; }
+      }
+      let blob;
+      try { blob = await API[this.provider].read(n); } catch (e) { if (e && e.name === 'NotFoundError') listings.clear(); throw e; }
+      if (key && whole(blob)) kput(KEPT.files, key, { tag, blob });
+      return asFile(blob);
+    }
+    // what this browser kept of the file goes: the next getFile({ kept: true }) downloads it
+    async dropKept() { if (this.root) await kdel(KEPT.files, this.root + '|' + this.node.id); }
     async createWritable() {
       const parts = [];
       const self = this;
@@ -439,8 +705,11 @@ const CloudFolder = (() => {
         },
         async close() {
           const blob = new Blob(parts, { type: 'application/json' });
-          await API[self.provider].write(self.node, blob);
-          self.node.modified = Date.now();
+          const tag = (await API[self.provider].write(self.node, blob)) || '';
+          const n = self.node;
+          n.modified = Date.now(); n.size = blob.size; n.tag = tag; n.seen = Date.now();
+          if (self.root && tag) kput(KEPT.files, self.root + '|' + n.id, { tag, blob });
+          patch(self.root, items => { const it = items[n.id]; if (it) { it.t = tag; it.s = blob.size; it.m = n.modified; } });
         },
         async abort() { parts.length = 0; },
       };
@@ -449,40 +718,71 @@ const CloudFolder = (() => {
     async requestPermission() { return 'granted'; }
   }
   class CloudDir {
-    constructor(provider, node, label) { this.kind = 'directory'; this.name = node.name; this.provider = provider; this.node = node; this.label = label || ''; this.cloud = true; }
+    constructor(provider, node, label, root) {
+      this.kind = 'directory'; this.name = node.name; this.provider = provider; this.node = node; this.label = label || ''; this.cloud = true;
+      this.root = root || rootKeyOf(provider, node);
+    }
     async *values() {
       const byName = await listed(this.provider, this.node, true);       // a listing asked for is always a new one
-      for (const n of byName.values()) yield n.dir ? new CloudDir(this.provider, n) : new CloudFile(this.provider, n);
+      for (const n of byName.values()) yield n.dir ? new CloudDir(this.provider, n, '', this.root) : new CloudFile(this.provider, n, this.root);
+    }
+    // Every file under this folder in one go, checked with the provider first:
+    // [{ name, path, folder, handle, dir }] as clientfile.js's walk gives them.
+    // opts.depth: how many folders down (3); opts.skip(name, parentPath, parentDepth):
+    // true for a folder not to enter.
+    async tree(opts) {
+      const o = opts || {}, depth = typeof o.depth === 'number' ? o.depth : 3;
+      const st = await checked(this.provider, this.node);
+      let found;
+      if (st.noDelta) found = await listedTree(this.provider, this.node, depth, o.skip);
+      else {
+        const hit = checks.get(rootKeyOf(this.provider, this.node));
+        found = flatten(viewOf(this.provider, this.node, st, (hit && hit.at) || Date.now()), this.node, depth, o.skip);
+      }
+      const dirs = new Map([[this.node.id, this]]);
+      return found.map(f => {
+        let dir = dirs.get(f.parentNode.id);
+        if (!dir) { dir = new CloudDir(this.provider, f.parentNode, '', this.root); dirs.set(f.parentNode.id, dir); }
+        return { name: f.node.name, path: f.folder ? f.folder + '/' + f.node.name : f.node.name, folder: f.folder, handle: new CloudFile(this.provider, f.node, this.root), dir };
+      });
     }
     async *entries() { for await (const h of this.values()) yield [h.name, h]; }
     async getFileHandle(name, opts) {
       try {
         const n = await find(this.provider, this.node, name);
         if (n.dir) { const e = new Error('is a folder'); e.name = 'TypeMismatchError'; throw e; }
-        return new CloudFile(this.provider, n);
+        return new CloudFile(this.provider, n, this.root);
       } catch (e) {
         if (e.name !== 'NotFoundError' || !(opts && opts.create)) throw e;
         const made = await API[this.provider].create(this.node, name);
         remember(this.provider, this.node, made);
-        return new CloudFile(this.provider, made);
+        this.made(made);
+        return new CloudFile(this.provider, made, this.root);
       }
     }
     async getDirectoryHandle(name, opts) {
       try {
         const n = await find(this.provider, this.node, name);
         if (!n.dir) { const e = new Error('is a file'); e.name = 'TypeMismatchError'; throw e; }
-        return new CloudDir(this.provider, n);
+        return new CloudDir(this.provider, n, '', this.root);
       } catch (e) {
         if (e.name !== 'NotFoundError' || !(opts && opts.create)) throw e;
         const made = await API[this.provider].mkdir(this.node, name);
         remember(this.provider, this.node, made);
-        return new CloudDir(this.provider, made);
+        this.made(made);
+        return new CloudDir(this.provider, made, '', this.root);
       }
+    }
+    // a file or folder this page just made here: in the kept tree at once
+    made(n) {
+      const parent = this.node.id;
+      patch(this.root, items => { items[n.id] = { n: n.name, p: parent, d: n.dir ? 1 : 0, t: n.dir ? '' : (n.tag || ''), s: n.size || 0, m: n.modified || Date.now() }; });
     }
     async removeEntry(name) {
       const n = await find(this.provider, this.node, name);
       await API[this.provider].remove(n);
       remember(this.provider, this.node, n, true);
+      patch(this.root, items => { delete items[n.id]; });
     }
     async queryPermission() { return 'granted'; }
     async requestPermission() { return 'granted'; }
@@ -511,9 +811,11 @@ const CloudFolder = (() => {
           saved = got.folder || null;
           providers = got.providers || {};
           unknown = false;
+          // the account keeps no folder in OneDrive or Google Drive, or another one: what was kept of the old one goes
+          if (!saved) forgetKept(); else keepOnly(rootKeyOf(saved.provider, { driveId: saved.drive_id, id: saved.item_id }));
           break;
         } catch (e) {
-          if (e instanceof CloudError && !/^suite_(429|5\d\d)$/.test(e.code)) { saved = null; unknown = false; break; }   // signed out: the page goes to sign-in
+          if (e instanceof CloudError && !/^suite_(429|5\d\d)$/.test(e.code)) { saved = null; unknown = false; forgetKept(); break; }   // signed out: the page goes to sign-in, and nothing kept stays
           // in an app, a suite that can't be reached means no suite account here (or it is blocked):
           // the app carries on with a folder on this computer, as it always has
           if (SUITE && !(e instanceof CloudError)) { saved = null; unknown = false; break; }
@@ -556,6 +858,8 @@ const CloudFolder = (() => {
     };
     const st = providers[folder.provider];
     if (st !== 'ready') return fail(Object.assign(new CloudError(st === 'no_files' ? 'no_files' : 'not_connected', 'not ready'), st === 'other_account' ? { detail: 'onedrive_other_account' } : {}));
+    // what changed in the folder is asked for alongside the check below, so the page's first listing doesn't wait for it
+    if (folder.provider === 'onedrive') checked('onedrive', handleFor(folder).node).catch(() => {});
     let err = null;
     for (const wait of WAITS) {
       if (wait) await sleep(wait);
@@ -572,6 +876,7 @@ const CloudFolder = (() => {
   // From the page that chose "a folder on this computer": the only thing that takes the folder off the account.
   async function forget() {
     saved = null; opening = null;
+    forgetKept();
     try { await suite('/cloud-folder/clear'); } catch (e) { /* kept on the account; the next choice replaces it */ }
   }
 
@@ -850,7 +1155,7 @@ const CloudFolder = (() => {
     } catch (e) { return ''; }
   }
 
-  return { restore, open, problemOf, showProblem, showLocalNote, hideProblem, folderName, choose, browse, start, forget, current, returning, names: NAMES, label, say, CloudError,
+  return { restore, open, problemOf, showProblem, showLocalNote, hideProblem, folderName, choose, browse, start, forget, forgetKept, current, returning, names: NAMES, label, say, CloudError,
            _api: API, _handleFor: handleFor, _why: why };
 })();
 if (typeof module !== 'undefined') module.exports = CloudFolder;

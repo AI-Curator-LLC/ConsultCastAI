@@ -1296,9 +1296,9 @@
      debrief and its scores into the client's file. -->
 <!-- The clients folder in OneDrive or Google Drive, kept on the account (the suite's js/cloudfolder.js,
      copied unchanged): opened on its own at sign-in, before a folder on this computer. -->
-<script src="cloudfolder.js?v=3" data-suite="https://aicsuite.ai-curator.ai"></script>
-<script src="clientfile.js?v=5"></script>
-<script src="client_practice.js?v=1"></script>
+<script src="cloudfolder.js?v=4" data-suite="https://aicsuite.ai-curator.ai"></script>
+<script src="clientfile.js?v=6"></script>
+<script src="client_practice.js?v=2"></script>
 <script type="module">
 import { createClient, AnamEvent } from "https://cdn.jsdelivr.net/npm/@anam-ai/js-sdk@4/+esm";
 
@@ -3131,6 +3131,9 @@ window.logout = async function(){
   // forgets the token.
   const token = TOKEN;
   clearToken();
+  // what this browser kept of the clients folder in OneDrive or Google Drive
+  // (cloudfolder.js), so nothing of this account's clients stays for whoever signs in next
+  try{ indexedDB.deleteDatabase('aicsuite-cloudfolder'); }catch(_){}
   if(token){
     try{
       await fetch(API_BASE + '/auth/logout', { method: 'POST', headers: { 'Authorization': 'Bearer ' + token }, keepalive: true });

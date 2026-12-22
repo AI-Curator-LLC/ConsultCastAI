@@ -27,6 +27,11 @@
 // `Prospects/` (see "Prospect files" below). list() never returns one, so no
 // client list or count shows a prospect; Convert makes it a client file.
 //
+// A folder in OneDrive or Google Drive is read through js/cloudfolder.js, which
+// keeps in this browser what it last read: a listing first asks the provider
+// what changed, and only the changed files are downloaded. A save always reads
+// the file itself before it writes, so a newer file is never overwritten.
+//
 // Works in the browser (window.ClientFile) and under node for the tests
 // (module.exports); the folder functions take any object shaped like a
 // FileSystemDirectoryHandle.
@@ -494,14 +499,104 @@ const ClientFile = (function () {
     return DIR;
   }
 
-  async function readHandle(fileHandle) {
-    const f = await fileHandle.getFile();
-    if (f.size > MAX_FILE_BYTES) throw new ClientFileError('too_large', 'This client file is too large to open.');
-    return parse(await f.text());
+  // kept: for a listing only. A folder in OneDrive or Google Drive (js/cloudfolder.js)
+  // may then give the copy kept in this browser, when the provider has just said the
+  // file hasn't changed. A save never asks for it: it always reads the file itself.
+  // A folder on this computer ignores it.
+  async function readHandle(fileHandle, kept) {
+    return readKept(fileHandle, kept, async f => {
+      if (f.size > MAX_FILE_BYTES) throw new ClientFileError('too_large', 'This client file is too large to open.');
+      return parse(await f.text());
+    });
+  }
+  // `read(file)`; when the file was the copy kept in this browser and can't be read,
+  // that copy is dropped and the file is read from OneDrive or Google Drive once more.
+  async function readKept(handle, kept, read) {
+    const f = await (kept ? handle.getFile({ kept: true }) : handle.getFile());
+    try { return await read(f); } catch (e) {
+      if (!(kept && f.kept && typeof handle.dropKept === 'function')) throw e;
+      await handle.dropKept();
+      return read(await handle.getFile({ kept: true }));
+    }
+  }
+  // `fn` over every item, a few at a time, the results in the items' order.
+  const AT_ONCE = 4;
+  async function each(items, fn) {
+    const out = new Array(items.length);
+    let next = 0;
+    async function worker() { while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); } }
+    await Promise.all(Array.from({ length: Math.min(AT_ONCE, items.length) }, worker));
+    return out;
   }
 
+  // ---- never save over a file that could not be read in full ------------------
+  // The rule for every file here, and for _prospects.json and _marketing.json: a file
+  // that is there but can't be read in full (no connection, a refusal, half a file, an
+  // empty or damaged one) is never written over, and only a file the folder itself says
+  // is not there may be started new. Any other answer is a failure, never "it isn't there".
+  const gone = e => !!e && e.name === 'NotFoundError';
+  // The file's handle, or null when it is confirmed not to be there.
+  async function lookup(dir, name) {
+    try { return await dir.getFileHandle(name); } catch (e) { if (gone(e)) return null; throw e; }
+  }
+  // Files this page made and has not written yet: the only empty files that may be written.
+  const unwritten = new WeakMap();
+  const waiting = (dir, name) => unwritten.has(dir) && unwritten.get(dir).has(name);
+  function setWaiting(dir, name, on) {
+    if (!unwritten.has(dir)) unwritten.set(dir, new Set());
+    if (on) unwritten.get(dir).add(name); else unwritten.get(dir).delete(name);
+  }
+  // What is on disk now, for a save: `read(handle)` in full, or null for a file confirmed
+  // not to be there (made here, and entry.handle set). Throws for anything else.
+  // `entry.handle` may be missing (not there when the page opened): it is looked for again.
+  async function current(entry, dir, name, read) {
+    let h = entry.handle || await lookup(dir, name);
+    if (h) {
+      try { const doc = await read(h); entry.handle = h; return doc; } catch (e) {
+        if (gone(e)) {
+          h = await lookup(dir, name);
+          if (h) { const doc = await read(h); entry.handle = h; return doc; }
+        } else if (waiting(dir, name) && (await h.getFile()).size === 0) { entry.handle = h; return null; }
+        else throw e;
+      }
+    }
+    h = await dir.getFileHandle(name, { create: true });
+    setWaiting(dir, name, true);
+    // another tab or device made it in between: then it is read like any other
+    if ((await h.getFile()).size) { const doc = await read(h); setWaiting(dir, name, false); entry.handle = h; return doc; }
+    entry.handle = h;
+    return null;
+  }
+  const written = (dir, name) => setWaiting(dir, name, false);
+  // The file could not be read, so nothing was saved: file_damaged (empty, half a file, not
+  // ours), file_newer (a newer version of the suite saved it) or file_unread (not reached).
+  const DAMAGED = ['unreadable', 'not_client_file', 'no_id', 'not_me_file', 'not_prospects_file', 'not_marketing_file', 'too_large'];
+  const whyOf = e => (e && e.code === 'newer_version' ? 'newer' : e && DAMAGED.includes(e.code) ? 'damaged' : 'unread');
+  function refused(e, fileName) {
+    const err = new ClientFileError('file_' + whyOf(e), 'Not saved: ' + fileName + ' could not be read in full, so it was not written over.');
+    err.fileName = fileName; err.why = whyOf(e); err.cause = e;
+    return err;
+  }
+  // Every save that fails says so on the page, whoever asked for it and whatever they do
+  // with the error (js/core.js FileNotice shows it).
+  async function saving(fileName, work) {
+    try { return await work(); } catch (e) {
+      if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined' && document.dispatchEvent && !(e && e.told)) {
+        try { e.told = true; } catch (x) { /* a frozen error */ }
+        const why = e && e.why ? e.why : e instanceof ClientFileError || (e && /FileError$/.test(e.name)) ? 'other' : 'unread';
+        document.dispatchEvent(new CustomEvent('aicsuite:notsaved', { detail: { error: e, why, fileName: (e && e.fileName) || fileName } }));
+      }
+      throw e;
+    }
+  }
+  // current(), its failures as refused().
+  async function readForSave(entry, dir, name, read) {
+    try { return await current(entry, dir, name, read); } catch (e) { throw refused(e, name); }
+  }
+
+  // Whether the name is taken. A lookup that fails is a failure, never "the name is free".
   async function exists(dir, name) {
-    try { await dir.getFileHandle(name); return true; } catch (e) { return false; }
+    try { return !!(await lookup(dir, name)); } catch (e) { if (e && e.name === 'TypeMismatchError') return true; throw e; }
   }
   async function freeName(dir, base, ext) {
     const x = ext || EXT;
@@ -522,25 +617,67 @@ const ClientFile = (function () {
   // not entered, and only the files asked for are ever read.
   const MAX_DEPTH = 3;
   const SKIP_DIRS = [ARCHIVE_DIR, 'node_modules', '__pycache__'];
+  // The suite's own folders, which never hold a client or prospect file: its
+  // marketing folder at the top (js/marketingfile.js), and under a client or a
+  // prospect the saved outreach emails and exported reports.
+  const TOOL_TOP = ['_marketing'];
+  const TOOL_BELOW = ['outreach', 'reports'];
   function skipDir(name) { return name.startsWith('.') || SKIP_DIRS.includes(name.toLowerCase()); }
+  // Whether a folder is entered: `name` in the folder at `depth` (0: the clients
+  // folder itself). opts.only: at the top, this folder alone (the prospect
+  // files, all under Prospects/); opts.not: at the top, never these (the
+  // client files are never under Prospects/).
+  function skipper(opts) {
+    const only = opts && opts.only ? String(opts.only).toLowerCase() : '';
+    const not = ((opts && opts.not) || []).map(n => String(n).toLowerCase());
+    return (name, folder, depth) => {
+      const n = String(name).toLowerCase();
+      if (skipDir(name)) return true;
+      if (depth === 0) return TOOL_TOP.includes(n) || not.includes(n) || (!!only && n !== only);
+      return TOOL_BELOW.includes(n);
+    };
+  }
 
   // Every file under the clients folder (or `root`) whose name passes `want`:
   // [{ name, path, handle, dir, folder }]. `path` is relative to the clients
   // folder ("Acme/acme.client.json"), `folder` is its folder's path ("" at
-  // the top), `dir` that folder's handle.
-  async function walk(want, root) {
-    const out = [];
-    async function visit(dir, folder, depth) {
-      for await (const entry of dir.values()) {
-        if (entry.kind === 'directory') {
-          if (depth < MAX_DEPTH && !skipDir(entry.name)) await visit(entry, folder ? folder + '/' + entry.name : entry.name, depth + 1);
-        } else if (want(entry.name)) {
-          out.push({ name: entry.name, path: folder ? folder + '/' + entry.name : entry.name, handle: entry, dir, folder });
-        }
+  // the top), `dir` that folder's handle. `opts`: see skipper().
+  // A folder in OneDrive or Google Drive answers for its whole tree at once
+  // (js/cloudfolder.js tree()); a folder on this computer is read folder by
+  // folder, a few at a time.
+  // the same order every time, whichever folder answered first
+  const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  async function walk(want, root, opts) {
+    const top = root || requireDir(), skip = skipper(opts);
+    if (typeof top.tree === 'function') {
+      let all = null;
+      try { all = await top.tree({ depth: MAX_DEPTH, skip }); } catch (e) {
+        // the provider's own refusals are the caller's to show; anything else falls back to the folder-by-folder read
+        if (e && (e.code || e.status || e.name === 'NotFoundError')) throw e;
       }
+      if (all) return all.filter(f => want(f.name)).map(f => ({ name: f.name, path: f.path, handle: f.handle, dir: f.dir, folder: f.folder })).sort(byPath);
     }
-    await visit(root || requireDir(), '', 0);
-    return out;
+    const out = [];
+    let busy = 0;
+    const waiting = [];
+    const turn = () => (busy < AT_ONCE ? (busy++, Promise.resolve()) : new Promise(go => waiting.push(go)));
+    const done = () => { const go = waiting.shift(); if (go) go(); else busy--; };
+    async function visit(dir, folder, depth) {
+      const below = [];
+      await turn();
+      try {
+        for await (const entry of dir.values()) {
+          if (entry.kind === 'directory') {
+            if (depth < MAX_DEPTH && !skip(entry.name, folder, depth)) below.push([entry, folder ? folder + '/' + entry.name : entry.name]);
+          } else if (want(entry.name)) {
+            out.push({ name: entry.name, path: folder ? folder + '/' + entry.name : entry.name, handle: entry, dir, folder });
+          }
+        }
+      } finally { done(); }
+      await Promise.all(below.map(([d, f]) => visit(d, f, depth + 1)));
+    }
+    await visit(top, '', 0);
+    return out.sort(byPath);
   }
 
   // Every client file in the folder and its subfolders (not the archive),
@@ -549,18 +686,21 @@ const ClientFile = (function () {
   // folder }. ConsultCastAI's practice file (sessions with no client), at the
   // top of the folder, is not a client: it comes back on its own as
   // `practice` (or null).
+  const isClientFile = n => n.toLowerCase().endsWith(EXT);
+  const NOT_PROSPECTS = { not: [PROSPECTS_DIR] };
+  const ONLY_PROSPECTS = { only: PROSPECTS_DIR };
+  // The files read, a few at a time: [{ f, doc }] or [{ f, error }], in the walk's order.
+  const readAll = files => each(files, async f => {
+    try { return { f, doc: await readHandle(f.handle, true) }; } catch (e) { return { f, error: e }; }
+  });
   async function list() {
     const clients = [], unreadable = [];
     let practice = null;
-    for (const f of await walk(n => n.toLowerCase().endsWith(EXT))) {
-      try {
-        const doc = await readHandle(f.handle);
-        const entry = { fileName: f.path, handle: f.handle, doc, dir: f.dir, folder: f.folder };
-        if (!f.folder && f.name.toLowerCase() === PRACTICE_FILE) { practice = entry; continue; }
-        clients.push(entry);
-      } catch (e) {
-        unreadable.push({ fileName: f.path, reason: e.code || 'unreadable' });
-      }
+    for (const { f, doc, error } of await readAll(await walk(isClientFile, null, NOT_PROSPECTS))) {
+      if (error) { unreadable.push({ fileName: f.path, reason: error.code || 'unreadable' }); continue; }
+      const entry = { fileName: f.path, handle: f.handle, doc, dir: f.dir, folder: f.folder };
+      if (!f.folder && f.name.toLowerCase() === PRACTICE_FILE) { practice = entry; continue; }
+      clients.push(entry);
     }
     clients.sort((a, b) => String(b.doc.updatedAt || '').localeCompare(String(a.doc.updatedAt || '')));
     return { clients, unreadable, practice };
@@ -570,15 +710,20 @@ const ClientFile = (function () {
   // sessions practised with no client. An entry like open()'s.
   async function openPractice(app) {
     const dir = requireDir();
-    let handle;
-    try {
-      handle = await dir.getFileHandle(PRACTICE_FILE);
-    } catch (e) {
-      handle = await dir.getFileHandle(PRACTICE_FILE, { create: true });
-      await writeHandle(handle, blank({ name: 'Practice sessions' }, app || 'ccai'));
-    }
-    const doc = await readHandle(handle);
-    return { fileName: PRACTICE_FILE, handle, doc, base: clone(doc), dir, folder: '' };
+    return saving(PRACTICE_FILE, async () => {
+      const entry = { handle: null };
+      let doc = await readForSave(entry, dir, PRACTICE_FILE, h => readHandle(h));
+      if (!doc) {
+        doc = blank({ name: 'Practice sessions' }, app || 'ccai');
+        await writeHandle(entry.handle, doc);
+        written(dir, PRACTICE_FILE);
+      }
+      return { fileName: PRACTICE_FILE, handle: entry.handle, doc, base: clone(doc), dir, folder: '' };
+    });
+  }
+  // A client file as it is on disk now, before it is replaced on purpose (an uploaded newer copy).
+  async function readNow(entry) {
+    try { return await readHandle(entry.handle); } catch (e) { throw refused(e, entry.fileName); }
   }
 
   // One client, by id (the `?client=<id>` the suite opens an app with). The
@@ -603,7 +748,8 @@ const ClientFile = (function () {
   // after the client (made, or the one already there), or into `opts.dir`
   // (with `opts.folder`, its path) when given: the migration writes next to
   // the old files.
-  async function create(client, app, opts) {
+  const create = (client, app, opts) => saving(slugify(client && client.name) + EXT, () => createNow(client, app, opts));
+  async function createNow(client, app, opts) {
     const root = requireDir();
     const doc = blank(client, app);
     let dir = opts && opts.dir, folder = opts && opts.dir ? String(opts.folder || '') : '';
@@ -621,15 +767,18 @@ const ClientFile = (function () {
   // it, write it back. `opts.keys`: the keys the app manages in its own
   // section (see mergeSection). Returns the saved document; the entry's base
   // moves on so the next save only carries later changes.
-  async function save(entry, mine, app, opts) {
+  // A file that can't be read in full (or is no longer there) is never written: the save is
+  // refused (file_unread, file_damaged, file_newer) and the entry stays as it was.
+  const save = (entry, mine, app, opts) => saving((entry && entry.fileName) || '', () => saveNow(entry, mine, app, opts));
+  async function saveNow(entry, mine, app, opts) {
     if (!entry || !entry.handle) throw new ClientFileError('no_file', 'This client has no file to save to.');
     // a prospect converted meanwhile (in another tab or app) is a client file now: never written as a prospect again
-    if (isProspectFile(entry.fileName) && entry.dir && !(await exists(entry.dir, entry.handle.name))) await prospectGone(entry);
-    let disk = null;
-    try { disk = await readHandle(entry.handle); } catch (e) {
-      if (e && e.code && e.code !== 'unreadable') throw e;
-      // the file vanished or was emptied: write this app's copy whole
+    if (isProspectFile(entry.fileName) && entry.dir) {
+      let there;
+      try { there = await exists(entry.dir, entry.handle.name); } catch (e) { throw refused(e, entry.fileName); }
+      if (!there) await prospectGone(entry);
     }
+    const disk = await readNow(entry);
     const doc = merge(disk, entry.base, mine, app, opts);
     await writeHandle(entry.handle, doc);
     entry.doc = doc;
@@ -653,12 +802,9 @@ const ClientFile = (function () {
   // Every prospect file in the folder: { prospects, unreadable }, newest first.
   async function listProspects() {
     const prospects = [], unreadable = [];
-    for (const f of await walk(isProspectFile)) {
-      try {
-        prospects.push({ fileName: f.path, handle: f.handle, doc: await readHandle(f.handle), dir: f.dir, folder: f.folder });
-      } catch (e) {
-        unreadable.push({ fileName: f.path, reason: e.code || 'unreadable' });
-      }
+    for (const { f, doc, error } of await readAll(await walk(isProspectFile, null, ONLY_PROSPECTS))) {
+      if (error) unreadable.push({ fileName: f.path, reason: error.code || 'unreadable' });
+      else prospects.push({ fileName: f.path, handle: f.handle, doc, dir: f.dir, folder: f.folder });
     }
     prospects.sort((a, b) => String(b.doc.updatedAt || '').localeCompare(String(a.doc.updatedAt || '')));
     return { prospects, unreadable };
@@ -690,7 +836,8 @@ const ClientFile = (function () {
   // name), `prospect` { id, placeId } links it to its entry in
   // _prospects.json. Its own folder under Prospects/, a new one per prospect
   // (two prospects with one name never share a folder).
-  async function createProspect(client, prospect, app) {
+  const createProspect = (client, prospect, app) => saving(slugify(client && client.name) + PROSPECT_EXT, () => createProspectNow(client, prospect, app));
+  async function createProspectNow(client, prospect, app) {
     const root = requireDir();
     const doc = blank(client, app);
     const p = isObj(prospect) ? prospect : {};
@@ -714,10 +861,11 @@ const ClientFile = (function () {
   // prospect's own folder (its exported reports) move with it, renamed only
   // if the client folder already has one by that name. The client file is
   // written before anything is removed. `target`: an entry or its fileName.
-  async function convertProspect(target, client, app) {
+  const convertProspect = (target, client, app) => saving(typeof target === 'string' ? target : target.fileName, () => convertNow(target, client, app));
+  async function convertNow(target, client, app) {
     const root = requireDir();
     const path = typeof target === 'string' ? target : target.fileName;
-    const all = await walk(isProspectFile);
+    const all = await walk(isProspectFile, null, ONLY_PROSPECTS);
     const me = all.find(f => f.path === path);
     if (!me) await prospectGone(typeof target === 'string' ? '' : target);
     const now = new Date().toISOString();
@@ -737,6 +885,11 @@ const ClientFile = (function () {
     await me.dir.removeEntry(me.name);
     if (own) {
       for await (const entry of me.dir.values()) {
+        // its Outreach folder joins one the client folder already has, rather than becoming "Outreach-2"
+        if (entry.kind === 'directory' && entry.name === 'Outreach' && await dirExists(dir, 'Outreach')) {
+          await mergeDir(entry, await dir.getDirectoryHandle('Outreach'));
+          continue;
+        }
         if (entry.kind === 'directory') {
           let n = entry.name, i = 2;
           while (await dirExists(dir, n)) n = `${entry.name}-${i++}`;
@@ -780,32 +933,38 @@ const ClientFile = (function () {
     out.consultant = Object.assign({}, c, { branding: Object.assign(blankBranding(), isObj(c.branding) ? c.branding : {}) });
     return out;
   }
-  // The file as an entry like open()'s; a blank one (not yet written) when
-  // it isn't there: it is made by the first save.
+  async function readMe(handle, kept) {
+    return readKept(handle, kept, async f => {
+      if (f.size > MAX_FILE_BYTES) throw new ClientFileError('too_large', 'The planner file is too large to open.');
+      const text = await f.text();
+      let raw;
+      try { raw = JSON.parse(text); } catch (e) { throw new ClientFileError('unreadable', 'The planner file could not be read as JSON.'); }
+      return normalizeMe(raw);
+    });
+  }
+  // The file as an entry like open()'s; a blank one (not yet written) only when
+  // it is confirmed not to be there: it is made by the first save.
   async function openMe() {
     const dir = requireDir();
-    let handle = null;
-    try { handle = await dir.getFileHandle(ME_FILE); } catch (e) { handle = null; }
-    let doc = blankMe();
-    if (handle) {
-      const f = await handle.getFile();
-      if (f.size > MAX_FILE_BYTES) throw new ClientFileError('too_large', 'The planner file is too large to open.');
-      let raw;
-      try { raw = JSON.parse(await f.text()); } catch (e) { throw new ClientFileError('unreadable', 'The planner file could not be read as JSON.'); }
-      doc = normalizeMe(raw);
-    }
+    let handle, doc;
+    try {
+      handle = await lookup(dir, ME_FILE);
+      doc = handle ? await readMe(handle, true) : blankMe();
+    } catch (e) { try { e.fileName = ME_FILE; } catch (x) { /* a frozen error */ } throw e; }
     return { fileName: ME_FILE, handle, doc, base: clone(doc), dir, folder: '' };
   }
   // A silent save with the same rules as a client file: re-read, merge this
   // writer's changes (tasks by id, focus and notes by date, the calendar
   // block three ways), write back. Made the first time.
+  // Refused, with nothing written, when the file is there and can't be read in full.
   async function saveMe(entry, mine) {
     const dir = requireDir();
-    let disk = null;
-    if (entry.handle) {
-      try { const f = await entry.handle.getFile(); disk = normalizeMe(JSON.parse(await f.text())); } catch (e) { disk = null; }
-    }
-    const from = disk || blankMe(), base = entry.base || blankMe();
+    return saving(ME_FILE, () => saveMeNow(entry, mine, dir));
+  }
+  async function saveMeNow(entry, mine, dir) {
+    const disk = await readForSave(entry, dir, ME_FILE, h => readMe(h));
+    const base = entry.base || blankMe();
+    const from = disk || clone(base);      // no longer there: made again from all this page has, never from nothing
     const out = clone(from);
     out.tasks = mergeTasks(from.tasks, base.tasks, mine.tasks);
     out.focus = mergeByKey(from.focus, base.focus, mine.focus);
@@ -814,8 +973,8 @@ const ClientFile = (function () {
     // the consultant's branding (the suite's Account page), field by field
     if (isObj(mine.consultant)) out.consultant = mergeFields(from.consultant, base.consultant, mine.consultant, ['branding']);
     out.updatedAt = new Date().toISOString();
-    if (!entry.handle) entry.handle = await dir.getFileHandle(ME_FILE, { create: true });
     await writeHandle(entry.handle, out);
+    written(dir, ME_FILE);
     entry.doc = out;
     entry.base = clone(out);
     return out;
@@ -846,7 +1005,7 @@ const ClientFile = (function () {
   async function archive(target) {
     const root = requireDir();
     const path = typeof target === 'string' ? target : target.fileName;
-    const all = await walk(n => n.toLowerCase().endsWith(EXT));
+    const all = await walk(isClientFile, null, NOT_PROSPECTS);
     const me = all.find(f => f.path === path);
     if (!me) throw new ClientFileError('not_found', 'That client is not in your clients folder.');
     const arch = await root.getDirectoryHandle(ARCHIVE_DIR, { create: true });
@@ -876,9 +1035,28 @@ const ClientFile = (function () {
     return ARCHIVE_DIR + '/' + fileName;
   }
   async function dirExists(dir, name) {
-    try { await dir.getDirectoryHandle(name); return true; } catch (e) { return false; }
+    try { await dir.getDirectoryHandle(name); return true; } catch (e) {
+      if (gone(e)) return false;
+      if (e && e.name === 'TypeMismatchError') return true;      // a file has that name
+      throw e;
+    }
   }
   // Every file and folder of `src` into `dst`, byte for byte.
+  // Copies src into dst, keeping what dst has: a file whose name is taken there gets "-2", "-3"...
+  async function mergeDir(src, dst) {
+    for await (const entry of src.values()) {
+      if (entry.kind === 'directory') { await mergeDir(entry, await dst.getDirectoryHandle(entry.name, { create: true })); continue; }
+      const dot = entry.name.lastIndexOf('.');
+      const stem = dot > 0 ? entry.name.slice(0, dot) : entry.name, ext = dot > 0 ? entry.name.slice(dot) : '';
+      let n = entry.name, i = 2;
+      while (await exists(dst, n)) n = `${stem}-${i++}${ext}`;
+      const f = await entry.getFile();
+      const data = typeof f.arrayBuffer === 'function' ? await f.arrayBuffer() : await f.text();
+      const w = await (await dst.getFileHandle(n, { create: true })).createWritable();
+      await w.write(data);
+      await w.close();
+    }
+  }
   async function copyDir(src, dst) {
     for await (const entry of src.values()) {
       if (entry.kind === 'directory') {
@@ -930,7 +1108,10 @@ const ClientFile = (function () {
     ClientFileError, newId, slugify, nameKey, blank, normalize, parse, serialize, merge, mergeFields, mergeSection, mergeCalendar, mergeMeetings, mergeTasks,
     hasFolderAccess, restore, reconnect, pick, pickLocal, useFolder, folderName, inCloud, cloudFailed, cloudProblem: () => CLOUD_PROBLEM, walk, folderNameFor, list, open, openPractice, openMe, saveMe, branding, create, save, archive,
     listProspects, openProspect, createProspect, convertProspect,
+    lookup, readForSave, written, saving, readNow,
     openOneFile, downloadOneFile,
+    // signing out: what js/cloudfolder.js kept of the folder in this browser goes
+    forgetKept: async () => { if (cloud() && typeof CloudFolder.forgetKept === 'function') await CloudFolder.forgetKept(); },
   };
 })();
 if (typeof module !== 'undefined') module.exports = ClientFile;

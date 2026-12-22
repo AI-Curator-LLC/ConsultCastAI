@@ -22,10 +22,19 @@
    prospect made a client meanwhile is written to its client file. Plain
    script, loaded before the page's module; the module calls
    CcaiClientFile.record() once a debrief is shown.
+
+   A file that is there but can't be read in full is never written over
+   (clientfile.js refuses the save), and a client whose file can't be read
+   is never taken for one that isn't there: only a folder that was read in
+   full may say a client is gone. Every save that doesn't happen is said
+   under the debrief, in the suite's words, and the debrief waits on the
+   page with Try again.
    ===================================================================== */
 (function(){
   const PICK_KEY = 'consultcastai_client';   // sessionStorage: the client chosen in this tab
-  const S = { folder: 'none', clients: [], prospects: [], pending: null };
+  // folder: 'ready' | 'choose' | 'reconnect' | 'unreachable' (there, but not opened just now) | 'unsupported' | 'cloud'
+  // unreadable: the files the last listing could not read in full; partial: a listing that failed
+  const S = { folder: 'none', clients: [], prospects: [], unreadable: [], partial: false, pending: null };
   // the picked value: a client file's id, or PROSPECT + a prospect file's id
   const PROSPECT = 'prospect:';
   const isProspectPick = v => String(v || '').startsWith(PROSPECT);
@@ -38,6 +47,69 @@
     if(text != null) n.textContent = text;
     return n;
   }
+  // ---- what is said when a file can't be read or saved (the suite's own words) ------------
+  const PRACTICE_FILE = '_practice.client.json';
+  const isPractice = f => String(f || '').split('/').pop().toLowerCase() === PRACTICE_FILE;
+  function what(files){
+    files = [].concat(files || []).filter(Boolean);
+    if(!files.length) return 'your clients folder';
+    if(files.length === 1) return isPractice(files[0]) ? 'your practice sessions file (' + PRACTICE_FILE + ')' : 'the file ' + files[0];
+    return 'the files ' + files.join(', ');
+  }
+  const RENAME = 'If this keeps happening, put back an older version or a backup copy of the file. If you have neither, rename the file (do not delete it) and reload this page';
+  const TEXT = {
+    unread: w => 'Not saved. ConsultCastAI could not reach ' + w + ' just now. Check your connection and your clients folder, then try again.',
+    damaged: (w, practice) => 'Not saved. ConsultCastAI could not read all of ' + w + ', so it did not write over it. Try again. ' + RENAME
+      + (practice ? ': ConsultCastAI starts a new, empty one.' : '.'),
+    newer: w => 'Not saved. A newer version of the suite saved ' + w + '. Reload this page and try again.',
+    open: w => 'ConsultCastAI could not open ' + w + ' just now, so what is in it is not shown here. Nothing was changed. Reload this page to try again.',
+    openDamaged: w => 'ConsultCastAI could not read all of ' + w + ', so what is in it is not shown here. Nothing was changed. Reload this page. '
+      + 'If this keeps happening, put back an older version or a backup copy of the file. If you have neither, rename the file (do not delete it) and reload.',
+  };
+  // a file read that failed because the file itself is damaged (empty, half a file, not JSON, not a client file)
+  const DAMAGED = /^(unreadable|not_|no_id|too_large)/;
+  const damagedReason = r => DAMAGED.test(String(r || '')) && r !== 'not_connected';
+  // the folder itself can't be used until it is chosen or allowed again
+  const needsFolder = e => !!e && (['no_folder', 'not_connected', 'no_files', 'no_access'].includes(e.code) || e.name === 'NotAllowedError' || e.name === 'SecurityError');
+  // Why a save didn't happen, in words: e is clientfile.js's refusal (file_unread, file_damaged,
+  // file_newer, with fileName) or anything else that stopped it (the folder not reached).
+  function notSaved(e){
+    const file = e && e.fileName;
+    if(e && e.why === 'damaged') return TEXT.damaged(what(file), isPractice(file));
+    if(e && e.why === 'newer') return TEXT.newer(what(file));
+    if(e && e.code === 'file_not_opened') return damagedReason(e.reason) ? TEXT.damaged(what(e.files), e.files.length === 1 && isPractice(e.files[0])) : TEXT.unread(what(e.files));
+    return TEXT.unread(what(file));
+  }
+  // The client's (or prospect's) file was not found in a listing that could not read every
+  // file: it may be one of those. Never taken for "not there".
+  function notOpened(files){
+    const err = new Error('The client file could not be opened.');
+    err.code = 'file_not_opened';
+    err.files = files.map(f => f.fileName);
+    err.reason = files.every(f => damagedReason(f.reason)) ? 'unreadable' : 'unread';
+    return err;
+  }
+  // The listing of every client (and prospect) file, and whether it was read in full.
+  async function listAll(withProspects){
+    const l = await ClientFile.list();
+    let unreadable = (l.unreadable || []).slice();
+    if(withProspects) unreadable = unreadable.concat((await ClientFile.listProspects()).unreadable || []);
+    return sortOut(unreadable);
+  }
+  // list() says 'unreadable' both for a damaged file and for one that could not be read at all
+  // (a folder on this computer gives no reason then): each is tried once more to tell which.
+  async function sortOut(unreadable){
+    if(!unreadable.some(f => f.reason === 'unreadable')) return unreadable;
+    const unread = f => Object.assign({}, f, { reason: 'unread' });
+    let files;
+    try{ files = await ClientFile.walk(() => true); }catch(_){ return unreadable.map(f => f.reason === 'unreadable' ? unread(f) : f); }
+    return Promise.all(unreadable.map(async f => {
+      if(f.reason !== 'unreadable') return f;
+      const hit = files.find(x => x.path === f.fileName);
+      try{ if(hit) await hit.handle.getFile(); return f; }catch(_){ return unread(f); }
+    }));
+  }
+
   function chosen(){ try{ return sessionStorage.getItem(PICK_KEY) || ''; }catch(_){ return ''; } }
   function choose(id){ try{ if(id) sessionStorage.setItem(PICK_KEY, id); else sessionStorage.removeItem(PICK_KEY); }catch(_){} }
 
@@ -70,36 +142,57 @@
       sel.append(...clients);
     }
     const known = v => [...sel.options].some(o => o.value && o.value === v);
+    // the client picked is not in the folder: forgotten only when every file was read; a client
+    // whose file could not be read stays picked, and its debrief waits until the file opens
+    let missing = false;
     if(want && !known(want) && S.folder === 'ready'){
-      choose('');
+      if(S.unreadable.length || S.partial){
+        missing = true;
+        const o = opt(isProspectPick(want) ? 'Prospect file could not be opened' : 'Client file could not be opened', want);
+        sel.append(o);
+      }else{
+        choose('');
+      }
     }
     sel.value = known(want) ? want : '';
     // the closed select shows a prospect as one (the options are made anew on each render)
     const picked = sel.selectedOptions[0];
-    if(picked && isProspectPick(picked.value)) picked.textContent += ' (prospect)';
+    if(picked && isProspectPick(picked.value) && !missing) picked.textContent += ' (prospect)';
     sel.disabled = S.folder !== 'ready';
     btn.hidden = S.folder === 'unsupported';
-    btn.textContent = S.folder === 'ready' ? 'Change folder' : S.folder === 'reconnect' ? 'Reconnect folder' : 'Choose clients folder';
-    note.textContent = S.folder === 'ready'
+    btn.textContent = S.folder === 'ready' ? 'Change folder' : S.folder === 'reconnect' ? 'Reconnect folder'
+      : S.folder === 'unreachable' ? 'Try again' : 'Choose clients folder';
+    const unread = S.unreadable.filter(f => !damagedReason(f.reason)), damaged = S.unreadable.filter(f => damagedReason(f.reason));
+    note.textContent = S.folder === 'unreachable' ? TEXT.open(what([]))
+      : S.folder === 'ready' && missing
+      ? (damaged.length && !unread.length ? TEXT.openDamaged(what(damaged.map(f => f.fileName))) : TEXT.open(what(S.unreadable.map(f => f.fileName))))
+      : S.folder === 'ready'
       ? (isProspectPick(sel.value) ? 'The debrief and scores go into this prospect’s file, and stay with it when it becomes a client.'
         : sel.value ? 'The debrief and scores go into this client’s file.' : 'The debrief and scores go into your practice file.')
       : S.folder === 'reconnect' ? 'Reconnect your clients folder to keep debriefs in your client files.'
       : S.folder === 'unsupported' ? 'This browser cannot open your clients folder. Use Chrome or Edge to keep debriefs in your client files.'
       : 'Choose the folder where you keep your client files to keep each debrief with its client.';
   }
+  // Reading the folder writes nothing. A listing that fails leaves the pick as it was and says so.
   async function load(){
     S.folder = ClientFile.hasFolderAccess() ? await ClientFile.restore().catch(() => 'choose') : 'unsupported';
-    S.clients = []; S.prospects = [];
+    S.clients = []; S.prospects = []; S.unreadable = []; S.partial = false;
     if(S.folder === 'ready'){
-      try{ S.clients = (await ClientFile.list()).clients; }
-      catch(_){ S.folder = 'reconnect'; }
+      try{
+        const l = await ClientFile.list();
+        S.clients = l.clients; S.unreadable = await sortOut((l.unreadable || []).slice());
+      }catch(e){ S.folder = needsFolder(e) ? 'reconnect' : 'unreachable'; }
       if(S.folder === 'ready'){
-        try{ S.prospects = (await ClientFile.listProspects()).prospects; }catch(_){ S.prospects = []; }
+        try{
+          const l = await ClientFile.listProspects();
+          S.prospects = l.prospects; S.unreadable = S.unreadable.concat(await sortOut(l.unreadable || []));
+        }catch(_){ S.prospects = []; S.partial = true; }
       }
     }
     render();
   }
   async function ensureFolder(pickAnother){
+    if(!pickAnother && S.folder === 'unreachable') return (await ClientFile.restore()) === 'ready';     // the same folder, read again
     let st = pickAnother ? await ClientFile.pick() : await ClientFile.restore();
     if(st === 'reconnect') st = await ClientFile.reconnect();
     if(st === 'choose') st = await ClientFile.pick();
@@ -159,10 +252,25 @@
     }
     n.hidden = false;
   }
+  // The client's (or prospect's) file, or the practice file. "Not found" stands only when the
+  // folder was read in full; otherwise the file could not be opened, and nothing is written.
+  async function opened(id, prospect){
+    const open = () => prospect ? ClientFile.openProspect(id.slice(PROSPECT.length)) : ClientFile.open(id);
+    try{
+      return await open();
+    }catch(e){
+      if(e && e.code === 'not_found'){
+        const unreadable = await listAll(prospect);
+        if(unreadable.length) throw notOpened(unreadable);
+        // the folder read anew, every file in full (a damaged kept copy dropped): asked once more
+        return open();
+      }
+      throw e;
+    }
+  }
   async function write(rec){
     const id = rec.clientId, prospect = isProspectPick(id);
-    const entry = prospect ? await ClientFile.openProspect(id.slice(PROSPECT.length))
-      : id ? await ClientFile.open(id) : await ClientFile.openPractice('ccai');
+    const entry = id ? await opened(id, prospect) : await ClientFile.openPractice('ccai');
     const had = arr((entry.doc.ccai || {}).sessions).filter(s => s && s.id !== rec.session.id);
     await ClientFile.save(entry, { ccai: { sessions: had.concat([rec.session]) }, lifecycle: { lastPracticeSession: rec.session.createdAt } },
                           'ccai', { keys: ['sessions'] });
@@ -185,14 +293,26 @@
         load();
         return flush();
       }
+      // the folder was read in full and the client is not in it: the practice file takes it
       if(e && e.code === 'not_found'){
         rec.clientId = '';
         choose('');
         return flush();
       }
-      S.folder = 'reconnect';
-      say('This debrief is not in a client file yet: the clients folder could not be opened.', { label: 'Reconnect folder', run: retry });
+      // nothing was written; the debrief waits here until the file can be read
+      if(needsFolder(e)){
+        S.folder = 'reconnect';
+        say('This debrief is not in a client file yet: the clients folder could not be opened.', { label: 'Reconnect folder', run: retry });
+        return;
+      }
+      say(notSaved(e), { label: 'Try again', run: again });
     }
+  }
+  // Try again after a save that didn't happen: the same debrief, the folder read anew.
+  async function again(){
+    if(S.folder !== 'ready'){ return retry(); }
+    await flush();
+    load();
   }
   async function retry(){
     try{ if(!await ensureFolder(false)) return; }catch(_){ return; }
@@ -222,6 +342,7 @@
         return;
       }
       if(S.folder === 'ready') return flush();
+      if(S.folder === 'unreachable'){ say(TEXT.unread(what([])), { label: 'Try again', run: retry }); return; }
       say('Keep this debrief in your client files?', { label: S.folder === 'reconnect' ? 'Reconnect folder' : 'Choose clients folder', run: retry });
     },
   };
