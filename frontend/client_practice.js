@@ -62,6 +62,8 @@
     damaged: (w, practice) => 'Not saved. ConsultCastAI could not read all of ' + w + ', so it did not write over it. Try again. ' + RENAME
       + (practice ? ': ConsultCastAI starts a new, empty one.' : '.'),
     newer: w => 'Not saved. A newer version of the suite saved ' + w + '. Reload this page and try again.',
+    // the file changed somewhere else while it was saved, 3 times (only if unchanged, the suite's step 0): the client by name
+    busy: name => 'Not saved. ' + name + ' changed somewhere else at the same moment. Your changes are still here.',
     open: w => 'ConsultCastAI could not open ' + w + ' just now, so what is in it is not shown here. Nothing was changed. Reload this page to try again.',
     openDamaged: w => 'ConsultCastAI could not read all of ' + w + ', so what is in it is not shown here. Nothing was changed. Reload this page. '
       + 'If this keeps happening, put back an older version or a backup copy of the file. If you have neither, rename the file (do not delete it) and reload.',
@@ -77,6 +79,7 @@
     const file = e && e.fileName;
     if(e && e.why === 'damaged') return TEXT.damaged(what(file), isPractice(file));
     if(e && e.why === 'newer') return TEXT.newer(what(file));
+    if(e && e.why === 'busy') return TEXT.busy(String(e.label || String(file || '').split('/').slice(-2, -1)[0] || 'Your practice sessions'));
     if(e && e.code === 'file_not_opened') return damagedReason(e.reason) ? TEXT.damaged(what(e.files), e.files.length === 1 && isPractice(e.files[0])) : TEXT.unread(what(e.files));
     return TEXT.unread(what(file));
   }

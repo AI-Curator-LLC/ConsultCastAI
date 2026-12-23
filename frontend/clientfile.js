@@ -577,6 +577,37 @@ const ClientFile = (function () {
     err.fileName = fileName; err.why = whyOf(e); err.cause = e;
     return err;
   }
+  // ---- only if unchanged ---------------------------------------------------------------
+  // In OneDrive or Google Drive (js/cloudfolder.js) a merging save writes the file only if it is
+  // still the version this save read. When it changed in between (LeadPilot, another tab or
+  // device), the save reads it again, merges again and writes again: 3 tries, then file_busy,
+  // with nothing written and this page's changes kept for the next save (the entry's base stays).
+  // Saves of the same file from this page go one after another. A folder on this computer: as before.
+  const TRIES = 3;
+  const queues = new Map();
+  function unchanged(fileName, attempt, label) {
+    const before = queues.get(fileName) || Promise.resolve();
+    const run = before.catch(() => {}).then(async () => {
+      for (let i = 1; ; i++) {
+        try { return await attempt(); } catch (e) {
+          if (!(e && e.code === 'changed')) throw e;
+          if (i >= TRIES) {
+            const err = new ClientFileError('file_busy', 'Not saved: ' + fileName + ' kept changing while it was saved.');
+            err.fileName = fileName; err.why = 'busy'; err.cause = e; err.label = label || '';
+            // the notice's Try again: the same save once more (read, merge, write), said again if it fails
+            err.retry = () => saving(fileName, () => unchanged(fileName, attempt, label));
+            throw err;
+          }
+        }
+      }
+    });
+    queues.set(fileName, run);
+    run.catch(() => {}).then(() => { if (queues.get(fileName) === run) queues.delete(fileName); });
+    return run;
+  }
+  // The writer for a save: "only if unchanged" in OneDrive or Google Drive when `checked`.
+  const writable = (handle, checked) => (checked && handle && handle.provider ? handle.createWritable({ ifUnchanged: true }) : handle.createWritable());
+
   // Every save that fails says so on the page, whoever asked for it and whatever they do
   // with the error (js/core.js FileNotice shows it).
   async function saving(fileName, work) {
@@ -604,8 +635,8 @@ const ClientFile = (function () {
     while (await exists(dir, name)) name = `${base}-${n++}${x}`;
     return name;
   }
-  async function writeHandle(fileHandle, doc) {
-    const w = await fileHandle.createWritable();
+  async function writeHandle(fileHandle, doc, checked) {
+    const w = await writable(fileHandle, checked);
     await w.write(serialize(doc));
     await w.close();
   }
@@ -769,7 +800,11 @@ const ClientFile = (function () {
   // moves on so the next save only carries later changes.
   // A file that can't be read in full (or is no longer there) is never written: the save is
   // refused (file_unread, file_damaged, file_newer) and the entry stays as it was.
-  const save = (entry, mine, app, opts) => saving((entry && entry.fileName) || '', () => saveNow(entry, mine, app, opts));
+  const save = (entry, mine, app, opts) => {
+    const name = (entry && entry.fileName) || '';
+    const label = (entry && entry.doc && entry.doc.client && entry.doc.client.name) || '';      // the client, by name, in the notice
+    return saving(name, () => unchanged(name, () => saveNow(entry, mine, app, opts), label));
+  };
   async function saveNow(entry, mine, app, opts) {
     if (!entry || !entry.handle) throw new ClientFileError('no_file', 'This client has no file to save to.');
     // a prospect converted meanwhile (in another tab or app) is a client file now: never written as a prospect again
@@ -780,7 +815,7 @@ const ClientFile = (function () {
     }
     const disk = await readNow(entry);
     const doc = merge(disk, entry.base, mine, app, opts);
-    await writeHandle(entry.handle, doc);
+    await writeHandle(entry.handle, doc, true);
     entry.doc = doc;
     entry.base = clone(doc);
     return doc;
@@ -959,7 +994,7 @@ const ClientFile = (function () {
   // Refused, with nothing written, when the file is there and can't be read in full.
   async function saveMe(entry, mine) {
     const dir = requireDir();
-    return saving(ME_FILE, () => saveMeNow(entry, mine, dir));
+    return saving(ME_FILE, () => unchanged(ME_FILE, () => saveMeNow(entry, mine, dir)));
   }
   async function saveMeNow(entry, mine, dir) {
     const disk = await readForSave(entry, dir, ME_FILE, h => readMe(h));
@@ -973,7 +1008,7 @@ const ClientFile = (function () {
     // the consultant's branding (the suite's Account page), field by field
     if (isObj(mine.consultant)) out.consultant = mergeFields(from.consultant, base.consultant, mine.consultant, ['branding']);
     out.updatedAt = new Date().toISOString();
-    await writeHandle(entry.handle, out);
+    await writeHandle(entry.handle, out, true);
     written(dir, ME_FILE);
     entry.doc = out;
     entry.base = clone(out);
@@ -1108,7 +1143,7 @@ const ClientFile = (function () {
     ClientFileError, newId, slugify, nameKey, blank, normalize, parse, serialize, merge, mergeFields, mergeSection, mergeCalendar, mergeMeetings, mergeTasks,
     hasFolderAccess, restore, reconnect, pick, pickLocal, useFolder, folderName, inCloud, cloudFailed, cloudProblem: () => CLOUD_PROBLEM, walk, folderNameFor, list, open, openPractice, openMe, saveMe, branding, create, save, archive,
     listProspects, openProspect, createProspect, convertProspect,
-    lookup, readForSave, written, saving, readNow,
+    lookup, readForSave, written, saving, readNow, unchanged, writable,
     openOneFile, downloadOneFile,
     // signing out: what js/cloudfolder.js kept of the folder in this browser goes
     forgetKept: async () => { if (cloud() && typeof CloudFolder.forgetKept === 'function') await CloudFolder.forgetKept(); },

@@ -279,7 +279,7 @@ FAKES = r"""
     pathOf(id) { const parts = []; for (let it = this.items.get(id); it && it.id !== this.root; it = this.items.get(it.parent)) parts.unshift(it.name); return parts.join('/'); }
     files() { const out = {}; for (const it of this.items.values()) if (!it.folder && it.id !== this.root) out[this.pathOf(it.id)] = it.text; return out; }
     json(it) { return it.folder ? { id: it.id, name: it.name, mimeType: G_FOLDER, modifiedTime: '2026-12-01T10:00:00Z' }
-      : { id: it.id, name: it.name, mimeType: 'application/json', modifiedTime: '2026-12-01T10:00:00Z', size: String(it.text.length), md5Checksum: 'md5-' + it.id + '-' + it.v }; }
+      : { id: it.id, name: it.name, mimeType: 'application/json', modifiedTime: '2026-12-01T10:00:00Z', size: String(it.text.length), md5Checksum: CloudFolder._md5(new TextEncoder().encode(it.text)) }; }
     target(url, method) {
       let m;
       if (url.startsWith(UPLOAD)) return { kind: 'write', path: '' };
@@ -311,6 +311,13 @@ FAKES = r"""
       }
       if ((m = /^\/files\/([^/?]+)\?alt=media/.exec(rest))) return new Response(this.items.get(m[1]).text, { status: 200 });
       if ((m = /^\/files\/([^/?]+)\?fields=id,trashed/.exec(rest))) return reply(200, { id: m[1], trashed: false });
+      // the check before a write (only if unchanged, the suite's step 0): `changing` is another
+      // writer that changes the file between this page's read and its write, every time
+      if ((m = /^\/files\/([^/?]+)\?fields=md5Checksum/.exec(rest))) {
+        const it = this.items.get(m[1]);
+        if (F()[this.pathOf(it.id)] === 'changing') { window.__hits++; it.text += ' '; it.v++; }
+        return reply(200, { md5Checksum: this.json(it).md5Checksum });
+      }
       if ((m = /^\/files\/root\?/.exec(rest))) return reply(200, this.json(this.items.get(this.root)));
       return reply(400, { error: { code: 400, message: method + ' ' + rest } });
     }
@@ -642,6 +649,27 @@ with sync_playwright() as p:
             ok, why = kept_and_added(HARBOR, doc(now, HARBOR_PATH))
             scenario(f"{where}, a rate limit (429 with Retry-After) at the save", [("waited for, then saved", ok and n.get("text", "").startswith("Saved"))],
                      {"why": why, "said": n.get("text")})
+            ctx.close()
+
+        # ---- I. the file keeps changing somewhere else while the debrief is saved (Google Drive) ----
+        # Another writer changes the client's file between each read and write: nothing of this
+        # page's is written over it, the client is named, and Try again saves it once it settles.
+        if mode == "gdrive":
+            print(f"\n=== I. {where}: the client's file keeps changing somewhere else at the save ===")
+            ctx, pg, errs = page(b, mode, "?client=" + HV_ID)
+            start = files_now(pg)
+            pg.evaluate("f => Object.assign(window.__faults, f)", {HARBOR_PATH: "changing"})
+            record(pg)
+            pg.wait_for_timeout(500)
+            n = note(pg) or {}
+            mid = doc(files_now(pg), HARBOR_PATH)
+            parts = [("the other change was met", pg.evaluate("() => window.__hits") > 0),
+                     ("nothing of this page's written", bool(mid) and not any(s.get("id") == "s-new" for s in (mid.get("ccai") or {}).get("sessions", []))),
+                     ("the client by name", n.get("text") == "Not saved. Harbor & Vine Kitchen changed somewhere else at the same moment. Your changes are still here."),
+                     ("the debrief waits with Try again", n.get("button") == "Try again")]
+            _, later = saved_later(pg, start, HARBOR_PATH, HARBOR)
+            scenario(f"{where}, client file, changed somewhere else at every save", parts + later + [("no page errors", not errs)],
+                     {"said": n.get("text"), "errors": errs})
             ctx.close()
 
         # ---- G. controls: these pass before and after the fix ----

@@ -194,6 +194,43 @@ const CloudFolder = (() => {
     constructor(code, message) { super(message); this.code = code; this.name = 'CloudFolderError'; }
   }
   const notFound = name => { const e = new Error(name + ' not found'); e.name = 'NotFoundError'; return e; };
+  // "only if unchanged" refused: the file changed after this save read it (read it again, merge again)
+  const changed = () => new CloudError('changed', 'the file changed after it was read');
+
+  // MD5 of the bytes, as Google Drive gives a file's md5Checksum: the version of the Google Drive
+  // file a save read, worked out here so the read needs no second call. Files up to MD5_MAX only.
+  const MD5_MAX = 8 * 1024 * 1024;
+  const MD5_S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+  const MD5_K = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0);
+  function md5(bytes) {
+    const n = bytes.length, len = (((n + 8) >>> 6) + 1) * 64;
+    const buf = new Uint8Array(len);
+    buf.set(bytes); buf[n] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(len - 8, (n * 8) >>> 0, true);
+    dv.setUint32(len - 4, Math.floor(n / 536870912), true);
+    let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    const M = new Uint32Array(16);
+    for (let off = 0; off < len; off += 64) {
+      for (let j = 0; j < 16; j++) M[j] = dv.getUint32(off + j * 4, true);
+      let A = a0, B = b0, C = c0, D = d0;
+      for (let i = 0; i < 64; i++) {
+        let F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+        F = (F + A + MD5_K[i] + M[g]) >>> 0;
+        const s = MD5_S[(i >>> 4) * 4 + (i % 4)];
+        A = D; D = C; C = B;
+        B = (B + ((F << s) | (F >>> (32 - s)))) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+    const out = new DataView(new ArrayBuffer(16));
+    [a0, b0, c0, d0].forEach((v, i) => out.setUint32(i * 4, v, true));
+    return Array.from(new Uint8Array(out.buffer), x => x.toString(16).padStart(2, '0')).join('');
+  }
 
   // ---- the suite: the account's folder, and the tokens ------------------------------
   async function suite(path, body) {
@@ -341,28 +378,52 @@ const CloudFolder = (() => {
     async read(file) {
       return (await call('onedrive', `${GRAPH}/drives/${file.driveId}/items/${file.id}/content`)).blob();
     },
+    // A save's read: the file's details (its version, the eTag, and an address to download it
+    // from), then its bytes from that address, so the write can be "only if unchanged" (If-Match).
+    // The same number of calls as read(): Graph's /content only sends the browser to that address.
+    async readForSave(file) {
+      const meta = await json('onedrive', `${GRAPH}/drives/${file.driveId}/items/${file.id}?$select=id,eTag,size,@microsoft.graph.downloadUrl`);
+      const version = String((meta && meta.eTag) || ''), at = meta && meta['@microsoft.graph.downloadUrl'];
+      if (!at) return { blob: await this.read(file), version };
+      let r;
+      // the download address carries its own authorization: no token goes there
+      try { r = await gate(() => fetch(at)); } catch (e) { throw new CloudError('network', e.message); }
+      if (r.status === 404) throw Object.assign(notFound(file.name), { status: 404 });
+      if (!r.ok) throw Object.assign(new CloudError('http_' + r.status, 'download ' + r.status), { status: r.status });
+      return { blob: await r.blob(), version };
+    },
     async create(dir, name) {
       const item = await json('onedrive', `${GRAPH}/drives/${dir.driveId}/items/${dir.id}:/${encodeURIComponent(name)}:/content?@microsoft.graph.conflictBehavior=fail`,
         { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: '' });
       return this.node(item, dir.driveId);
     },
-    // Returns the file's new tag ('' when OneDrive didn't say).
-    async write(file, blob) {
+    // Returns the file's new tag ('' when OneDrive didn't say). ifVersion: only if the file is
+    // still that version (its eTag); OneDrive itself refuses it otherwise (412), and that is changed().
+    async write(file, blob, ifVersion) {
+      try { return await this.writeNow(file, blob, ifVersion ? { 'If-Match': ifVersion } : {}); } catch (e) {
+        if (ifVersion && e && e.status === 412) throw changed();
+        throw e;
+      }
+    },
+    async writeNow(file, blob, only) {
+      const done = item => { file.version = String((item && item.eTag) || ''); return oneTag(item); };
       if (blob.size <= SIMPLE_MAX) {
-        const r = await call('onedrive', `${GRAPH}/drives/${file.driveId}/items/${file.id}/content`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
-        try { return oneTag(await r.json()); } catch (e) { return ''; }
+        const r = await call('onedrive', `${GRAPH}/drives/${file.driveId}/items/${file.id}/content`, { method: 'PUT', headers: Object.assign({ 'Content-Type': 'application/octet-stream' }, only), body: blob });
+        let item = null;
+        try { item = await r.json(); } catch (e) { /* OneDrive didn't say */ }
+        return done(item);
       }
       const session = await json('onedrive', `${GRAPH}/drives/${file.driveId}/items/${file.id}/createUploadSession`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }) });
+        { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, only), body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }) });
       const CHUNK = 320 * 1024 * 10;
       for (let at = 0; at < blob.size; at += CHUNK) {
         const end = Math.min(at + CHUNK, blob.size);
         // the upload address carries its own authorization: no token goes there
         const r = await fetch(session.uploadUrl, { method: 'PUT', headers: { 'Content-Range': `bytes ${at}-${end - 1}/${blob.size}` }, body: blob.slice(at, end) });
         if (!r.ok) throw new CloudError('upload_' + r.status, 'upload ' + r.status);
-        if (end === blob.size) { try { return oneTag(await r.json()); } catch (e) { return ''; } }
+        if (end === blob.size) { let item = null; try { item = await r.json(); } catch (e) { /* OneDrive didn't say */ } return done(item); }
       }
-      return '';
+      return done(null);
     },
     async mkdir(dir, name) {
       const item = await json('onedrive', `${GRAPH}/drives/${dir.driveId}/items/${dir.id}/children`,
@@ -404,6 +465,11 @@ const CloudFolder = (() => {
       return found;
     },
     async read(file) { return (await call('gdrive', `${DRIVE}/files/${file.id}?alt=media&supportsAllDrives=true`)).blob(); },
+    // A save's read: the bytes, and their MD5 as the version (Google Drive's md5Checksum).
+    async readForSave(file) {
+      const blob = await this.read(file);
+      return { blob, version: blob.size <= MD5_MAX ? md5(new Uint8Array(await blob.arrayBuffer())) : '' };
+    },
     async create(dir, name) {
       const boundary = 'aiccs' + Math.random().toString(36).slice(2);
       const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [dir.id] })}\r\n`
@@ -412,10 +478,19 @@ const CloudFolder = (() => {
         { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body });
       return this.node(f);
     },
-    // Returns the file's new tag ('' when Drive didn't say).
-    async write(file, blob) {
+    // Returns the file's new tag ('' when Drive didn't say). ifVersion: only if the file is still
+    // that version. Google Drive has no "only if unchanged", so the file's checksum is asked for
+    // just before the write (the server does the same: folder_server.py).
+    async write(file, blob, ifVersion) {
+      if (ifVersion) {
+        const now = await json('gdrive', `${DRIVE}/files/${file.id}?fields=md5Checksum&supportsAllDrives=true`);
+        if (now && now.md5Checksum && now.md5Checksum !== ifVersion) throw changed();
+      }
       const r = await call('gdrive', `${UPLOAD}/files/${file.id}?uploadType=media&supportsAllDrives=true&fields=${G_FIELDS}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: blob });
-      try { return gTag(await r.json()); } catch (e) { return ''; }
+      let f = null;
+      try { f = await r.json(); } catch (e) { /* Drive didn't say */ }
+      file.version = String((f && f.md5Checksum) || '');
+      return gTag(f);
     },
     async mkdir(dir, name) {
       const f = await json('gdrive', `${DRIVE}/files?supportsAllDrives=true&fields=id,name,mimeType,modifiedTime`,
@@ -688,16 +763,23 @@ const CloudFolder = (() => {
         const hit = await kget(KEPT.files, key);
         if (hit && hit.tag === tag && whole(hit.blob)) { const f = asFile(hit.blob); try { f.kept = true; } catch (e) { /* only a mark */ } return f; }
       }
+      // a download for a save (not opts.kept) also learns the file's version, for "only if unchanged"
       let blob;
-      try { blob = await API[this.provider].read(n); } catch (e) { if (e && e.name === 'NotFoundError') listings.clear(); throw e; }
+      try {
+        if (opts && opts.kept) blob = await API[this.provider].read(n);
+        else { const got = await API[this.provider].readForSave(n); blob = got.blob; n.version = got.version; }
+      } catch (e) { if (e && e.name === 'NotFoundError') listings.clear(); throw e; }
       if (key && whole(blob)) kput(KEPT.files, key, { tag, blob });
       return asFile(blob);
     }
     // what this browser kept of the file goes: the next getFile({ kept: true }) downloads it
     async dropKept() { if (this.root) await kdel(KEPT.files, this.root + '|' + this.node.id); }
-    async createWritable() {
+    // createWritable({ ifUnchanged: true }): written only if the file is still the version the last
+    // getFile() read; else close() throws changed() and nothing is written. Without it, or when the
+    // version isn't known, it is written as before.
+    async createWritable(opts) {
       const parts = [];
-      const self = this;
+      const self = this, only = !!(opts && opts.ifUnchanged);
       return {
         async write(data) {
           if (data && typeof data === 'object' && !(data instanceof Blob) && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data) && 'data' in data) data = data.data;
@@ -705,7 +787,7 @@ const CloudFolder = (() => {
         },
         async close() {
           const blob = new Blob(parts, { type: 'application/json' });
-          const tag = (await API[self.provider].write(self.node, blob)) || '';
+          const tag = (await API[self.provider].write(self.node, blob, only ? (self.node.version || '') : '')) || '';
           const n = self.node;
           n.modified = Date.now(); n.size = blob.size; n.tag = tag; n.seen = Date.now();
           if (self.root && tag) kput(KEPT.files, self.root + '|' + n.id, { tag, blob });
@@ -1156,6 +1238,6 @@ const CloudFolder = (() => {
   }
 
   return { restore, open, problemOf, showProblem, showLocalNote, hideProblem, folderName, choose, browse, start, forget, forgetKept, current, returning, names: NAMES, label, say, CloudError,
-           _api: API, _handleFor: handleFor, _why: why };
+           _api: API, _handleFor: handleFor, _why: why, _md5: md5 };
 })();
 if (typeof module !== 'undefined') module.exports = CloudFolder;
