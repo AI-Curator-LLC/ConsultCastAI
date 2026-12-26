@@ -579,7 +579,7 @@ const ClientFile = (function () {
   }
   // ---- only if unchanged ---------------------------------------------------------------
   // In OneDrive or Google Drive (js/cloudfolder.js) a merging save writes the file only if it is
-  // still the version this save read. When it changed in between (LeadPilot, another tab or
+  // still the version this save read. When it changed in between (AcquisPilot, another tab or
   // device), the save reads it again, merges again and writes again: 3 tries, then file_busy,
   // with nothing written and this page's changes kept for the next save (the entry's base stays).
   // Saves of the same file from this page go one after another. A folder on this computer: as before.
