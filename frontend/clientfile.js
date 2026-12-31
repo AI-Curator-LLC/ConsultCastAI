@@ -15,6 +15,10 @@
 //     carries only the fields this app changed since it opened the file.
 //   - Anything the app did not touch, including fields it does not know
 //     (added by hand or by a newer app), is kept exactly as it is on disk.
+//   - The client's people (`client.contacts`) merge person by person, the
+//     deals (`deals`) deal by deal and are never removed by a save, and
+//     "No thanks" and Do not contact (`client.contactPrefs`) once set stay
+//     set: only unmarkContactPrefs(), the consultant's own choice, clears them.
 //
 // The folder lives on the consultant's device. Nothing here talks to a
 // server. Browser folder permission belongs to one site, so each app (each
@@ -275,6 +279,90 @@ const ClientFile = (function () {
     return out;
   }
 
+  // The client's people (`client.contacts`), person by person (Scott,
+  // 2026-12-30): a person is known by their email, else their name, else
+  // their place in the list. What this writer changed since it opened the file
+  // is taken field by field; a person another writer added meanwhile is kept;
+  // a person this writer removed is removed; one another writer removed and
+  // this writer did not touch stays removed. The order is this writer's, with
+  // the people added meanwhile after it.
+  function personKeys(list) {
+    const seen = new Map();
+    return (Array.isArray(list) ? list : []).map((c, i) => {
+      const p = isObj(c) ? c : {};
+      const mail = String(p.email || '').trim().toLowerCase(), name = String(p.name || '').trim().toLowerCase();
+      const k = mail ? 'e:' + mail : name ? 'n:' + name : 'p:' + i;
+      const n = (seen.get(k) || 0) + 1;
+      seen.set(k, n);
+      return n > 1 ? k + '#' + n : k;
+    });
+  }
+  const byPerson = list => {
+    const keys = personKeys(list), out = new Map();
+    (Array.isArray(list) ? list : []).forEach((c, i) => out.set(keys[i], c));
+    return out;
+  };
+  function mergeContacts(disk, base, mine) {
+    const d = byPerson(disk), b = byPerson(base), m = byPerson(mine);
+    const out = [];
+    for (const [k, mi] of m) {
+      const bi = b.get(k), di = d.get(k);
+      if (same(bi, mi)) { if (di !== undefined) out.push(clone(di)); continue; }      // not touched here: as on disk
+      if (di === undefined || !isObj(di) || !isObj(mi)) { out.push(clone(mi)); continue; }
+      const one = clone(di);
+      for (const f of Object.keys(mi)) if (!same(isObj(bi) ? bi[f] : undefined, mi[f])) one[f] = clone(mi[f]);
+      out.push(one);
+    }
+    for (const [k, di] of d) if (!m.has(k) && !b.has(k)) out.push(clone(di));   // added by another writer meanwhile
+    return out;
+  }
+
+  // "No thanks" and Do not contact on a client (`client.contactPrefs`:
+  // { noThanks, doNotContact, at, by }): once set, no save, merge, import or
+  // one-file save can clear them. Only unmarkContactPrefs() can, and only for
+  // the flags it names.
+  const PREF_FLAGS = ['noThanks', 'doNotContact'];
+  const UNMARK = typeof Symbol === 'function' ? Symbol('unmark') : '__unmark';
+  function mergeContactPrefs(disk, base, mine, unmark) {
+    const d = isObj(disk) ? disk : {}, b = isObj(base) ? base : {}, m = isObj(mine) ? mine : {};
+    const out = clone(d);
+    let changed = false;
+    for (const f of PREF_FLAGS) {
+      if (same(b[f], m[f]) || !(f in m)) continue;
+      if (m[f] === true && d[f] !== true) { out[f] = true; changed = true; }
+      else if (m[f] !== true && d[f] === true && Array.isArray(unmark) && unmark.includes(f)) { out[f] = false; changed = true; }
+    }
+    if (changed) { out.at = typeof m.at === 'string' && m.at ? m.at : new Date().toISOString(); if (m.by) out.by = String(m.by); }
+    for (const f of PREF_FLAGS) if (d[f] === true && !(Array.isArray(unmark) && unmark.includes(f))) out[f] = true;
+    return Object.keys(out).length ? out : undefined;
+  }
+  // Both flags on: the one way to clear them is the consultant's own choice,
+  // made on the business's page (the CRM). `which`: the flags to clear.
+  async function unmarkContactPrefs(entry, which, app) {
+    const flags = (Array.isArray(which) ? which : [which]).filter(f => PREF_FLAGS.includes(f));
+    if (!flags.length) throw new ClientFileError('bad_flag', 'Nothing to clear.');
+    const mine = clone(entry.doc);
+    mine.client = isObj(mine.client) ? mine.client : {};
+    mine.client.contactPrefs = Object.assign({}, isObj(mine.client.contactPrefs) ? mine.client.contactPrefs : {});
+    flags.forEach(f => { mine.client.contactPrefs[f] = false; });
+    mine.client.contactPrefs.at = new Date().toISOString();
+    return save(entry, mine, APPS.includes(app) ? app : 'suite', { [UNMARK]: flags });
+  }
+
+  // The client's deals (`deals`, the CRM): by deal id, each deal field by
+  // field. A deal is never removed by a save: one missing from this writer's
+  // copy is kept as on disk (a deal is archived with `archived: true`).
+  function mergeDeals(disk, base, mine) {
+    const d = byId(disk), b = byId(base), m = byId(mine);
+    const out = new Map(Array.from(d, ([k, v]) => [k, clone(v)]));
+    for (const [id, mi] of m) {
+      const bi = b.get(id), di = out.get(id);
+      if (same(bi, mi)) continue;
+      out.set(id, di === undefined ? clone(mi) : mergeTask(di, bi, mi));
+    }
+    return Array.from(out.values());
+  }
+
   // What one app's save does to the file on disk. `base` is the file as this
   // app opened it (or last saved it); `mine` is the app's current copy;
   // `opts.keys` lists the keys the app manages in its own section. The shared
@@ -291,6 +379,14 @@ const ClientFile = (function () {
     for (const k of SHARED) {
       if (isObj(mine[k])) out[k] = mergeFields(disk[k], base && base[k], mine[k], NESTED[k]);
     }
+    const dc = isObj(disk.client) ? disk.client : {}, bc = isObj(base && base.client) ? base.client : {}, mc = isObj(mine.client) ? mine.client : {};
+    if (isObj(out.client)) {
+      // person by person against the copy this writer opened; a writer with no such copy (an entry read for
+      // a list, a new file) writes its list as before
+      if (Array.isArray(mc.contacts) && isObj(base) && !same(bc.contacts, mc.contacts)) out.client.contacts = mergeContacts(dc.contacts, bc.contacts, mc.contacts);
+      const prefs = mergeContactPrefs(dc.contactPrefs, bc.contactPrefs, mc.contactPrefs, opts && opts[UNMARK]);
+      if (prefs) out.client.contactPrefs = prefs; else delete out.client.contactPrefs;
+    }
     if (SECTION_APPS.includes(app) && (isObj(mine[app]) || app in disk)) {
       out[app] = mergeSection(disk[app], mine[app], opts && opts.keys);
     }
@@ -305,6 +401,8 @@ const ClientFile = (function () {
     if (isObj(mine.income) && !same(base && base.income, mine.income)) out.income = clone(mine.income);
     // the consultant's own tasks for this client (the suite's Planner): by task id
     if (Array.isArray(mine.tasks)) out.tasks = mergeTasks(disk.tasks, base && base.tasks, mine.tasks);
+    // the client's deals (the CRM): by deal id, never removed by a save
+    if (Array.isArray(mine.deals)) out.deals = mergeDeals(disk.deals, base && base.deals, mine.deals);
     out.updatedAt = new Date().toISOString();
     out.updatedBy = app;
     return out;
@@ -905,7 +1003,10 @@ const ClientFile = (function () {
     if (!me) await prospectGone(typeof target === 'string' ? '' : target);
     const now = new Date().toISOString();
     const doc = clone(await readHandle(me.handle));
+    const had = isObj(doc.client) && isObj(doc.client.contactPrefs) ? doc.client.contactPrefs : null;
     doc.client = Object.assign(doc.client, isObj(client) ? clone(client) : {});
+    // "No thanks" and Do not contact: set on either side stays set
+    if (had) doc.client.contactPrefs = mergeContactPrefs(had, had, isObj(client) && client.contactPrefs, null) || had;
     doc.prospect = Object.assign({}, isObj(doc.prospect) ? doc.prospect : {}, { convertedAt: now });
     doc.updatedAt = now;
     doc.updatedBy = APPS.includes(app) ? app : 'suite';
@@ -1141,6 +1242,7 @@ const ClientFile = (function () {
   return {
     FORMAT, VERSION, EXT, ARCHIVE_DIR, PRACTICE_FILE, ME_FILE, PROSPECT_EXT, PROSPECTS_DIR, isProspectFile, APPS, SECTION_APPS, STAGES, LIFECYCLE_FLAGS, LIFECYCLE_DATES,
     ClientFileError, newId, slugify, nameKey, blank, normalize, parse, serialize, merge, mergeFields, mergeSection, mergeCalendar, mergeMeetings, mergeTasks,
+    mergeContacts, mergeContactPrefs, mergeDeals, unmarkContactPrefs, PREF_FLAGS,
     hasFolderAccess, restore, reconnect, pick, pickLocal, useFolder, folderName, inCloud, cloudFailed, cloudProblem: () => CLOUD_PROBLEM, walk, folderNameFor, list, open, openPractice, openMe, saveMe, branding, create, save, archive,
     listProspects, openProspect, createProspect, convertProspect,
     lookup, readForSave, written, saving, readNow, unchanged, writable,

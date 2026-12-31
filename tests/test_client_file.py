@@ -122,7 +122,10 @@ print("\n=== 3. The Client picker and the client file ===")
 HV_ID = "6f1c2a7e-3b9d-4c51-9a0e-2f4d8b6c1a35"
 HARBOR = {"format": "aicsuite.client", "version": 1, "id": HV_ID, "updatedAt": "2026-10-20T10:00:00.000Z", "updatedBy": "cbai",
           "client": {"name": "Harbor & Vine Kitchen", "industry": "restaurant"}, "cbai": {"readiness": {"result": {"total_score": 58}}},
-          "abai": {"roles": [{"id": "r1", "name": "Server"}]}, "stage": "adopt", "lifecycle": {"readinessDone": True}}
+          "abai": {"roles": [{"id": "r1", "name": "Server"}]}, "stage": "adopt", "lifecycle": {"readinessDone": True},
+          "deals": [{"id": "d1", "name": "Assessment", "amount": 4500, "stage": "won"}]}
+HARBOR["client"]["contactPrefs"] = {"noThanks": False, "doNotContact": True, "at": "2026-12-30T10:00:00.000Z", "by": "suite"}
+HARBOR["client"]["contacts"] = [{"name": "Maya Ortiz", "role": "Owner", "email": "maya@example.com", "phone": ""}]
 BLUE = {"format": "aicsuite.client", "version": 1, "id": "11111111-2222-3333-4444-555555555555", "updatedAt": "2026-10-21T10:00:00.000Z",
         "updatedBy": "abai", "client": {"name": "Bluebird Dental"}, "stage": "diagnose", "lifecycle": {}}
 OLD_PRACTICE = {"format": "aicsuite.client", "version": 1, "id": "99999999-2222-3333-4444-555555555555", "updatedAt": "2026-10-01T10:00:00.000Z",
@@ -197,6 +200,9 @@ with sync_playwright() as p:
           d["lifecycle"].get("lastPracticeSession") == "2026-10-22T15:04:05.123Z" and d["lifecycle"].get("readinessDone") is True
           and d["cbai"]["readiness"]["result"]["total_score"] == 58 and d["abai"]["roles"][0]["name"] == "Server"
           and d["stage"] == "adopt" and d["updatedBy"] == "ccai", d["lifecycle"])
+    check("the CRM's deals, the client's people and Do not contact are kept",
+          [x["id"] for x in d.get("deals", [])] == ["d1"] and [c["email"] for c in d["client"].get("contacts", [])] == ["maya@example.com"]
+          and d["client"].get("contactPrefs", {}).get("doNotContact") is True, (d.get("deals"), d["client"]))
     check("the debrief says where it went", "Saved to Harbor & Vine Kitchen’s client file." in pg.inner_text("#ccaiFileNote"))
     pg.evaluate("(r) => CcaiClientFile.record(r, {})", dict(END, session_id="s-2")); pg.wait_for_timeout(500)
     pg.evaluate("(r) => CcaiClientFile.record(r, {})", dict(END, session_id="s-2")); pg.wait_for_timeout(500)
